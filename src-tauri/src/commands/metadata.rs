@@ -71,14 +71,28 @@ where
     F: FnOnce(&mut UserMetadata) + Send + 'static,
 {
     let _write = state.write_lock.lock().await;
-    let mut metadata = state
+    let cached = state
         .metadata
         .lock()
         .map_err(|e| format!("Failed to lock metadata: {e}"))?
-        .clone()
-        .unwrap_or_else(UserMetadata::new);
+        .clone();
 
     let saved = tauri::async_runtime::spawn_blocking(move || {
+        // Nothing loaded yet (a save before any load, e.g. the WebUI server
+        // after a restart): start from the file and its records, not from an
+        // empty copy that would overwrite them. A file that cannot be read
+        // fails the save, so it is never replaced; one that no longer parses
+        // is replaced, as before.
+        let mut metadata = match cached {
+            Some(metadata) => metadata,
+            None => match read_metadata_file(&get_user_data_path()?)? {
+                None => UserMetadata::new(),
+                Some(content) => parse_metadata(&content).unwrap_or_else(|error| {
+                    log::warn!("metadata: replacing a file that does not parse: {error}");
+                    UserMetadata::new()
+                }),
+            },
+        };
         mutate(&mut metadata);
         save_metadata_to_disk(&metadata).map(|()| metadata)
     })
@@ -134,13 +148,7 @@ pub async fn load_user_metadata(state: State<'_, MetadataState>) -> Result<UserM
 
     // Perform blocking file I/O off the async runtime
     let metadata = tauri::async_runtime::spawn_blocking(move || {
-        if path.exists() {
-            let content = fs::read_to_string(&path)
-                .map_err(|e| format!("Failed to read metadata file: {e}"))?;
-            serde_json::from_str(&content).map_err(|e| format!("Failed to parse metadata: {e}"))
-        } else {
-            Ok(UserMetadata::new())
-        }
+        read_metadata_file(&path)?.map_or_else(|| Ok(UserMetadata::new()), |c| parse_metadata(&c))
     })
     .await
     .map_err(|e| format!("Task join error: {e}"))??;
@@ -153,6 +161,20 @@ pub async fn load_user_metadata(state: State<'_, MetadataState>) -> Result<UserM
     *cached = Some(metadata.clone());
 
     Ok(metadata)
+}
+
+/// The metadata file's text; `None` when there is no file yet. Blocking.
+fn read_metadata_file(path: &Path) -> Result<Option<String>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| format!("Failed to read metadata file: {e}"))
+}
+
+fn parse_metadata(content: &str) -> Result<UserMetadata, String> {
+    serde_json::from_str(content).map_err(|e| format!("Failed to parse metadata: {e}"))
 }
 
 /// Internal helper to save metadata to disk (blocking)
@@ -394,6 +416,64 @@ mod tests {
         assert_eq!(on_disk.sessions.len(), N, "disk lost updates");
         let cached = state.metadata.lock().unwrap().clone().unwrap();
         assert_eq!(cached.sessions.len(), N, "cache lost updates");
+    }
+
+    fn save_name_in(state: &MetadataState, session_id: &str) -> Result<UserMetadata, String> {
+        let update = SessionMetadata {
+            custom_name: Some(session_id.to_string()),
+            ..Default::default()
+        };
+        tauri::async_runtime::block_on(update_session_metadata_in(
+            state,
+            session_id.to_string(),
+            update,
+        ))
+    }
+
+    /// A save before any load (the `WebUI` server after a restart) builds on
+    /// the file and keeps its records.
+    #[test]
+    fn a_save_before_any_load_builds_on_the_file() {
+        let (_guard, _temp) = setup_test_env();
+        save_name_in(&MetadataState::default(), "kept").unwrap();
+
+        let saved = save_name_in(&MetadataState::default(), "new").unwrap();
+
+        assert!(saved.get_session("kept").is_some());
+        assert!(saved.get_session("new").is_some());
+        let on_disk: UserMetadata =
+            serde_json::from_str(&fs::read_to_string(get_user_data_path().unwrap()).unwrap())
+                .unwrap();
+        assert!(on_disk.get_session("kept").is_some());
+        assert!(on_disk.get_session("new").is_some());
+    }
+
+    /// A file that cannot be read fails a save made before any load instead
+    /// of being replaced by a copy holding only that save. Bytes that are not
+    /// UTF-8 fail the read on every platform.
+    #[test]
+    fn a_save_before_any_load_keeps_a_file_it_cannot_read() {
+        let (_guard, _temp) = setup_test_env();
+        ensure_metadata_folder().unwrap();
+        let path = get_user_data_path().unwrap();
+        fs::write(&path, b"{\"sessions\":\xff\xfe}").unwrap();
+
+        let result = save_name_in(&MetadataState::default(), "new");
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{\"sessions\":\xff\xfe}");
+    }
+
+    /// A file that reads but does not parse is replaced, as before.
+    #[test]
+    fn a_save_before_any_load_replaces_a_file_that_does_not_parse() {
+        let (_guard, _temp) = setup_test_env();
+        ensure_metadata_folder().unwrap();
+        fs::write(get_user_data_path().unwrap(), "{ not json").unwrap();
+
+        let saved = save_name_in(&MetadataState::default(), "new").unwrap();
+
+        assert_eq!(saved.sessions.len(), 1);
     }
 
     #[test]
