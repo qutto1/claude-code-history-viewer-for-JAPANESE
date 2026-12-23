@@ -679,21 +679,17 @@ pub async fn get_provider_message_offset(
 
 /// Result cap handed to providers whose `search` takes no filters.
 ///
-/// Those providers keep their newest `max_results` matches and the date range
-/// is only applied afterwards, so a range that lies behind the newest matches
-/// (a custom "from–to" in the past) would find nothing once more than
-/// `max_results` newer messages match the query. Claude and Codex take the
-/// filters themselves and narrow before they cap; the rest get a much larger
-/// cap whenever a date range is active, and the final truncate still bounds
-/// what is returned.
-const DATE_FILTERED_PROVIDER_LIMIT: usize = 20_000;
+/// Those providers keep `max_results` matches and the filters are only applied
+/// afterwards, so a narrowed search (one project, one message type, a date
+/// range in the past) would find nothing once `max_results` other messages
+/// match the query. Claude and Codex take the filters themselves and narrow
+/// before they cap; the rest get a much larger cap whenever a filter is
+/// active, and the final truncate still bounds what is returned.
+const FILTERED_PROVIDER_LIMIT: usize = 20_000;
 
 fn provider_search_limit(max_results: usize, filters: &Value) -> usize {
-    if filters
-        .get("dateRange")
-        .is_some_and(|range| !range.is_null())
-    {
-        max_results.max(DATE_FILTERED_PROVIDER_LIMIT)
+    if crate::commands::session::has_active_filters(filters) {
+        max_results.max(FILTERED_PROVIDER_LIMIT)
     } else {
         max_results
     }
@@ -1391,33 +1387,110 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_search_limit_is_unchanged_without_a_date_range() {
-        assert_eq!(provider_search_limit(250, &serde_json::json!({})), 250);
-        assert_eq!(
-            provider_search_limit(250, &serde_json::json!({ "messageType": "user" })),
-            250
-        );
-        // A null range is "no range" for the filters, so it must not widen the cap.
-        assert_eq!(
-            provider_search_limit(250, &serde_json::json!({ "dateRange": null })),
-            250
-        );
+    fn provider_search_limit_is_unchanged_without_an_active_filter() {
+        // Values the filters read as "no restriction" must not widen the cap.
+        for filters in [
+            serde_json::json!({}),
+            serde_json::json!(null),
+            serde_json::json!({ "dateRange": null }),
+            serde_json::json!({ "messageType": "all" }),
+            serde_json::json!({ "projects": [], "projectPaths": [] }),
+            serde_json::json!({ "hasToolCalls": null }),
+        ] {
+            assert_eq!(provider_search_limit(250, &filters), 250, "{filters}");
+        }
     }
 
     #[test]
-    fn provider_search_limit_widens_when_a_date_range_is_active() {
-        let filters = serde_json::json!({
-            "dateRange": ["2026-09-01T00:00:00.000Z", "2026-09-30T23:59:59.999Z"]
-        });
-        assert_eq!(
-            provider_search_limit(250, &filters),
-            DATE_FILTERED_PROVIDER_LIMIT
-        );
+    fn provider_search_limit_widens_when_any_filter_is_active() {
+        for filters in [
+            serde_json::json!({
+                "dateRange": ["2026-09-01T00:00:00.000Z", "2026-09-30T23:59:59.999Z"]
+            }),
+            serde_json::json!({ "messageType": "user" }),
+            serde_json::json!({ "projects": ["app"] }),
+            serde_json::json!({ "projectPaths": ["copilot://x"] }),
+            // `false` drops messages as `true` does.
+            serde_json::json!({ "hasToolCalls": false }),
+            serde_json::json!({ "hasErrors": true }),
+            serde_json::json!({ "hasFileChanges": true }),
+        ] {
+            assert_eq!(
+                provider_search_limit(250, &filters),
+                FILTERED_PROVIDER_LIMIT,
+                "{filters}"
+            );
+        }
         // A caller asking for more than the widened cap keeps its own number.
         assert_eq!(
-            provider_search_limit(DATE_FILTERED_PROVIDER_LIMIT + 5, &filters),
-            DATE_FILTERED_PROVIDER_LIMIT + 5
+            provider_search_limit(
+                FILTERED_PROVIDER_LIMIT + 5,
+                &serde_json::json!({ "messageType": "user" })
+            ),
+            FILTERED_PROVIDER_LIMIT + 5
         );
+    }
+
+    /// A provider whose search takes no filters stops at its cap before the
+    /// filters run, so a narrowed search must not find less than there is.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn search_filters_apply_before_the_provider_cap() {
+        let home = crate::test_utils::SandboxHome::new();
+        let copilot_home = home.path().join(".copilot");
+        let previous = std::env::var_os("COPILOT_CLI_HOME");
+        std::env::set_var("COPILOT_CLI_HOME", &copilot_home);
+        for (id, cwd) in [("sa", "/work/client-a/app"), ("sb", "/work/client-b/app")] {
+            let dir = copilot_home.join("session-state").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let events = [
+                serde_json::json!({ "type": "session.start", "timestamp": "2026-01-01T00:00:00.000Z",
+                    "data": { "sessionId": id, "context": { "cwd": cwd } } }),
+                serde_json::json!({ "type": "assistant.message", "timestamp": "2026-01-01T00:00:01.000Z",
+                    "data": { "messageId": "m1", "content": "needle answer" } }),
+                serde_json::json!({ "type": "user.message", "timestamp": "2026-01-01T00:00:02.000Z",
+                    "data": { "content": "needle question" } }),
+            ]
+            .map(|event| event.to_string());
+            std::fs::write(dir.join("events.jsonl"), events.join("\n")).unwrap();
+        }
+        let search = |filters: Value| {
+            search_all_providers(
+                None,
+                "needle".to_string(),
+                Some(vec!["copilot".to_string()]),
+                None,
+                Some(filters),
+                Some(1),
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+            )
+        };
+
+        let by_type = search(serde_json::json!({ "messageType": "user" })).await;
+        let projects = providers::copilot::scan_projects().unwrap();
+        let mut by_project = Vec::new();
+        for project in &projects {
+            let hits = search(serde_json::json!({ "projectPaths": [project.path] })).await;
+            by_project.push((project.path.clone(), hits));
+        }
+        match previous {
+            Some(value) => std::env::set_var("COPILOT_CLI_HOME", value),
+            None => std::env::remove_var("COPILOT_CLI_HOME"),
+        }
+
+        let by_type = by_type.unwrap();
+        assert_eq!(by_type.len(), 1, "the assistant match filled the cap");
+        assert_eq!(by_type[0].message_type, "user");
+        assert_eq!(by_project.len(), 2);
+        for (path, hits) in by_project {
+            let hits = hits.unwrap();
+            assert_eq!(hits.len(), 1, "the other project filled the cap");
+            assert_eq!(hits[0].project_path.as_ref(), Some(&path));
+        }
     }
 
     #[tokio::test]

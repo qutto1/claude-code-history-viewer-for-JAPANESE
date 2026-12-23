@@ -595,15 +595,21 @@ pub(crate) fn validate_search_filters(filters: &serde_json::Value) -> Result<(),
     Ok(())
 }
 
-fn matches_filters(message: &ClaudeMessage, filters: &serde_json::Value) -> bool {
-    let Some(obj) = filters.as_object() else {
-        return true;
-    };
+/// Whether `filters` can drop any message at all. Reads them through the same
+/// helpers as `matches_filters`, so "no restriction" means the same in both.
+pub(crate) fn has_active_filters(filters: &serde_json::Value) -> bool {
+    selected_message_type(filters).is_some()
+        || selected_projects(filters).is_some()
+        || selected_project_path_keys(filters).is_some()
+        || ["hasToolCalls", "hasErrors", "hasFileChanges"]
+            .iter()
+            .any(|key| flag_filter(filters, key).is_some())
+        || date_range_bounds(filters).is_some()
+}
 
-    if let Some(message_type) = obj.get("messageType").and_then(serde_json::Value::as_str) {
-        if message_type != "all" && message.message_type != message_type {
-            return false;
-        }
+fn matches_filters(message: &ClaudeMessage, filters: &serde_json::Value) -> bool {
+    if selected_message_type(filters).is_some_and(|selected| message.message_type != selected) {
+        return false;
     }
 
     if let Some(selected) = selected_project_path_keys(filters) {
@@ -621,26 +627,21 @@ fn matches_filters(message: &ClaudeMessage, filters: &serde_json::Value) -> bool
         }
     }
 
-    if let Some(has_tool_calls_filter) =
-        obj.get("hasToolCalls").and_then(serde_json::Value::as_bool)
-    {
+    if let Some(has_tool_calls_filter) = flag_filter(filters, "hasToolCalls") {
         let has_calls = has_tool_calls(message);
         if has_calls != has_tool_calls_filter {
             return false;
         }
     }
 
-    if let Some(has_errors_filter) = obj.get("hasErrors").and_then(serde_json::Value::as_bool) {
+    if let Some(has_errors_filter) = flag_filter(filters, "hasErrors") {
         let has_message_error = has_errors(message);
         if has_message_error != has_errors_filter {
             return false;
         }
     }
 
-    if let Some(has_file_changes_filter) = obj
-        .get("hasFileChanges")
-        .and_then(serde_json::Value::as_bool)
-    {
+    if let Some(has_file_changes_filter) = flag_filter(filters, "hasFileChanges") {
         let has_message_file_changes = has_file_changes(message);
         if has_message_file_changes != has_file_changes_filter {
             return false;
@@ -661,6 +662,20 @@ fn matches_filters(message: &ClaudeMessage, filters: &serde_json::Value) -> bool
     }
 
     true
+}
+
+/// The message type a search is narrowed to; `"all"` is no restriction.
+fn selected_message_type(filters: &serde_json::Value) -> Option<&str> {
+    filters
+        .get("messageType")?
+        .as_str()
+        .filter(|message_type| *message_type != "all")
+}
+
+/// A yes/no filter such as `hasErrors`. `false` restricts too: it keeps only
+/// the messages without the property.
+fn flag_filter(filters: &serde_json::Value, key: &str) -> Option<bool> {
+    filters.get(key)?.as_bool()
 }
 
 /// The projects a search is narrowed to: `None` unless `projects` holds at
