@@ -70,6 +70,34 @@ const renderedUuids = (messages: ClaudeMessage[]): string[] => {
   return uuids;
 };
 
+describe("messages without a timestamp", () => {
+  it.each(["amazonq", "kiro"] as const)("keeps %s replies next to their prompts", (provider) => {
+    const reply = (id: string): ClaudeMessage => ({
+      ...msg(id, 0), provider, type: "assistant", role: "assistant", timestamp: "",
+    });
+    const rows = [
+      msg("later", 2), reply("answer2"), msg("earlier", 1), reply("answer1"),
+    ];
+    expect(renderedUuids(rows)).toEqual(["earlier", "answer1", "later", "answer2"]);
+    expect(rows[1]?.timestamp).toBe("");
+  });
+
+  it("keeps the recorded order when the recorded times already ascend", () => {
+    const untimed = (id: string): ClaudeMessage => ({ ...msg(id, 0), timestamp: "" });
+    const rows = [msg("a", 1), untimed("b"), msg("c", 2), untimed("d")];
+    expect(renderedUuids(rows)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("keeps an untimed row in place when a window has no root", () => {
+    const rows = [
+      msg("a", 1, "outside"),
+      { ...msg("b", 0, "a"), timestamp: "" },
+      msg("c", 2, "b"),
+    ];
+    expect(renderedUuids(rows)).toEqual(["a", "b", "c"]);
+  });
+});
+
 describe("flattenMessageTree on a windowed message set", () => {
   /**
    * The shape a user actually meets: older messages whose parents fell outside
