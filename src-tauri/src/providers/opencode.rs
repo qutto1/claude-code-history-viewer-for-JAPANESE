@@ -518,9 +518,9 @@ pub fn load_child_sessions_from_db(
         Ok(ChildSession {
             id: row.get(0)?,
             title: row.get(1)?,
-            created_at: epoch_ms_to_rfc3339(row.get::<_, u64>(2)?),
-            updated_at: epoch_ms_to_rfc3339(row.get::<_, u64>(3)?),
-            message_count: row.get(4)?,
+            created_at: epoch_ms_to_rfc3339(crate::providers::sql_unsigned(row, 2)?),
+            updated_at: epoch_ms_to_rfc3339(crate::providers::sql_unsigned(row, 3)?),
+            message_count: crate::providers::sql_unsigned(row, 4)?,
         })
     }) else {
         return Vec::new();
@@ -911,9 +911,9 @@ fn scan_projects_from_db(base_path: &str, db_file: &str) -> Option<Vec<ClaudePro
                 id: row.get(0)?,
                 worktree: row.get(1)?,
                 name: row.get(2)?,
-                time_created: row.get(3)?,
-                time_updated: row.get(4)?,
-                session_count: row.get(5)?,
+                time_created: crate::providers::sql_unsigned(row, 3)?,
+                time_updated: crate::providers::sql_unsigned(row, 4)?,
+                session_count: crate::providers::sql_unsigned(row, 5)?,
             })
         })
         .ok()?
@@ -976,9 +976,9 @@ fn scan_global_directory_projects(
 
     let rows = match stmt.query_map(rusqlite::params![&project.id], |row| {
         let directory: String = row.get(0)?;
-        let session_count: usize = row.get(1)?;
-        let first_created: Option<u64> = row.get(2)?;
-        let last_updated: Option<u64> = row.get(3)?;
+        let session_count: usize = crate::providers::sql_unsigned(row, 1)?;
+        let first_created: Option<u64> = crate::providers::optional_sql_unsigned(row, 2)?;
+        let last_updated: Option<u64> = crate::providers::optional_sql_unsigned(row, 3)?;
         Ok((directory, session_count, first_created, last_updated))
     }) {
         Ok(rows) => rows,
@@ -1036,10 +1036,10 @@ fn load_sessions_from_db(
         .query_map([project_ref.storage_id()], |row| {
             let session_id: String = row.get(0)?;
             let title: String = row.get(1)?;
-            let time_created: u64 = row.get(2)?;
-            let time_updated: u64 = row.get(3)?;
+            let time_created: u64 = crate::providers::sql_unsigned(row, 2)?;
+            let time_updated: u64 = crate::providers::sql_unsigned(row, 3)?;
             let directory: String = row.get(4)?;
-            let message_count: usize = row.get(5)?;
+            let message_count: usize = crate::providers::sql_unsigned(row, 5)?;
 
             let created_at = epoch_ms_to_rfc3339(time_created);
             let updated_at = epoch_ms_to_rfc3339(time_updated);
@@ -2012,6 +2012,46 @@ mod tests {
         // children are not claimed by a sibling parent.
         assert!(
             load_child_sessions_from_db(&base, OPENCODE_DB_FILE, "proj1", "ses_child_a").is_empty()
+        );
+    }
+
+    /// SQLite `INTEGER` is signed: a row with a negative time cannot be read as
+    /// unsigned, so it is skipped instead of wrapping around.
+    #[test]
+    fn sqlite_rows_with_negative_integers_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = create_test_db(tmp.path());
+        seed_test_data(&conn);
+        conn.execute_batch(
+            "INSERT INTO project (id, worktree, name, time_created, time_updated)
+                 VALUES ('proj_bad', '/tmp/bad', 'bad', -1, 1700000100000);
+             INSERT INTO session (id, project_id, title, time_created, time_updated)
+                 VALUES ('ses_bad', 'proj1', 'Bad', 1700000000000, -1);
+             INSERT INTO session (id, project_id, title, time_created, time_updated, parent_id)
+                 VALUES ('ses_bad_child', 'proj1', 'Bad child', -1, 1700000000000, 'ses_001');",
+        )
+        .unwrap();
+        drop(conn);
+        let base = tmp.path().to_string_lossy().to_string();
+
+        let projects = scan_projects_from_db(&base, OPENCODE_DB_FILE).unwrap();
+        assert_eq!(
+            projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec!["my-project"]
+        );
+
+        let sessions =
+            load_sessions_from_db(&base, OPENCODE_DB_FILE, &project_ref("proj1")).unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|s| s.actual_session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ses_001"]
+        );
+
+        assert!(
+            load_child_sessions_from_db(&base, OPENCODE_DB_FILE, "proj1", "ses_001").is_empty()
         );
     }
 

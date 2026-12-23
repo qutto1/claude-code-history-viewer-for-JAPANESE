@@ -128,7 +128,7 @@ fn load_sessions_conn(conn: &Connection, project_dir: &str) -> Result<Vec<Claude
             let title: Option<String> = row.get(1)?;
             let created: Option<i64> = row.get(2)?;
             let updated: Option<i64> = row.get(3)?;
-            let msg_cnt: usize = row.get(4)?;
+            let msg_cnt: usize = crate::providers::sql_unsigned(row, 4)?;
             Ok((id, title, created, updated, msg_cnt))
         })
         .map_err(|e| e.to_string())?
@@ -379,10 +379,14 @@ fn open_db(path: &Path) -> Result<Connection, String> {
 
 fn project_stats(conn: &Connection) -> Result<(usize, usize, String), String> {
     let session_count: usize = conn
-        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| {
+            crate::providers::sql_unsigned(r, 0)
+        })
         .map_err(|e| e.to_string())?;
     let message_count: usize = conn
-        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| {
+            crate::providers::sql_unsigned(r, 0)
+        })
         .unwrap_or(0);
     let last: Option<i64> = conn
         .query_row("SELECT MAX(updated_at) FROM sessions", [], |r| r.get(0))
