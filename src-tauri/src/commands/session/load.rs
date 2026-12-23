@@ -2494,14 +2494,50 @@ struct LineUuidClassifier {
 /// Loading a chat-style window with `offset = 0, limit = n + 1` therefore
 /// guarantees the message is inside the window.
 ///
-/// Iterates newest → oldest so deep links to recent messages exit early.
-#[allow(unsafe_code)] // Required for mmap performance optimization
+/// Walks the continuation chain as `load_session_messages_paginated` does:
+/// newest file first, skipping a predecessor that cannot be read. Within a
+/// file it iterates newest → oldest, so deep links to recent messages exit
+/// early.
 pub fn get_session_message_offset(
     session_path: String,
     message_uuid: String,
     exclude_sidechain: Option<bool>,
 ) -> Result<Option<usize>, String> {
-    let path = Path::new(&session_path);
+    let exclude = exclude_sidechain.unwrap_or(false);
+    let chain = super::chain::resolve_session_chain(Path::new(&session_path));
+
+    let mut newer_visible = 0usize;
+    for (index, path) in chain.iter().rev().enumerate() {
+        let is_leaf = index == 0;
+        match scan_file_for_message(path, &message_uuid, exclude) {
+            Ok((visible, found)) => {
+                newer_visible += visible;
+                if found {
+                    return Ok(Some(newer_visible));
+                }
+            }
+            Err(error) if is_leaf => return Err(error),
+            Err(error) => {
+                log::warn!(
+                    "Skipping unreadable predecessor in session offset chain {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Scan one file newest → oldest for `message_uuid`. Returns the number of
+/// viewer-visible lines passed on the way (all of the file's when the message
+/// is not in it) and whether it was found.
+#[allow(unsafe_code)] // Required for mmap performance optimization
+fn scan_file_for_message(
+    path: &Path,
+    message_uuid: &str,
+    exclude: bool,
+) -> Result<(usize, bool), String> {
     let file = session_files::open_regular_file(path)
         .map_err(|e| format!("Failed to open session file: {e}"))?;
 
@@ -2511,7 +2547,6 @@ pub fn get_session_message_offset(
     let mmap = unsafe { Mmap::map(&file) }
         .map_err(|e| format!("Failed to memory-map session file: {e}"))?;
 
-    let exclude = exclude_sidechain.unwrap_or(false);
     let line_ranges = find_line_ranges(&mmap);
 
     let mut newer_visible = 0usize;
@@ -2545,12 +2580,12 @@ pub fn get_session_message_offset(
             |uuid| uuid == message_uuid,
         );
         if is_target {
-            return Ok(Some(newer_visible));
+            return Ok((newer_visible, true));
         }
         newer_visible += 1;
     }
 
-    Ok(None)
+    Ok((newer_visible, false))
 }
 
 /// Load a chat-style window of messages from a SINGLE file (the pre-chain
@@ -3596,6 +3631,53 @@ mod tests {
         // Sidechain uuid itself is findable when not excluded
         let sidechain = get_session_message_offset(path, "uuid-2".to_string(), None).unwrap();
         assert_eq!(sidechain, Some(1));
+    }
+
+    /// The offset is in the index space of the paginated loader, which walks
+    /// the whole continuation chain, also past lines that classify but do not
+    /// parse and rows without a uuid.
+    #[tokio::test]
+    async fn test_get_session_message_offset_walks_the_continuation_chain() {
+        let temp_dir = TempDir::new().unwrap();
+        let older_content = format!(
+            "{}\n{}\n{}\n",
+            create_sample_user_message("uuid-1", "session-1", "Before"),
+            r#"{"type":"mode","sessionId":"session-1","timestamp":"2025-06-26T10:00:30Z"}"#,
+            create_sample_assistant_message("tail-uuid", "session-1", "Earlier reply")
+        );
+        create_test_jsonl_file(&temp_dir, "older.jsonl", &older_content);
+
+        let newer_content = format!(
+            "{{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"boundary-1\",\"logicalParentUuid\":\"tail-uuid\",\"sessionId\":\"session-2\",\"timestamp\":\"2025-06-26T10:02:00Z\"}}\n{}\n{}\n{}\n",
+            create_unparseable_classified_lines("new"),
+            r#"{"uuid":"side-1","sessionId":"session-2","timestamp":"2025-06-26T10:03:00Z","type":"user","message":{"role":"user","content":"Sidechain"},"isSidechain":true}"#,
+            create_sample_assistant_message("uuid-4", "session-2", "Latest reply")
+        );
+        let newer_path = create_test_jsonl_file(&temp_dir, "newer.jsonl", &newer_content);
+        let path = newer_path.to_string_lossy().to_string();
+
+        for (exclude, visible) in [(None, 6), (Some(true), 5)] {
+            let mut found = 0;
+            for message in load_session_messages(path.clone()).await.unwrap() {
+                if exclude.is_some() && message.is_sidechain == Some(true) {
+                    continue;
+                }
+                let offset =
+                    get_session_message_offset(path.clone(), message.uuid.clone(), exclude)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{} not found", message.uuid));
+                let page = load_session_messages_paginated(path.clone(), offset, 1, exclude)
+                    .await
+                    .unwrap();
+                assert_eq!(page.messages[0].uuid, message.uuid);
+                found += 1;
+            }
+            assert_eq!(found, visible);
+        }
+        assert_eq!(
+            get_session_message_offset(path, "no-such-uuid".to_string(), None).unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
