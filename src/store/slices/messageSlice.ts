@@ -464,6 +464,12 @@ export const createMessageSlice: StateCreator<
     // full-session fetch is no longer trustworthy either way.
     fullSessionCache = null;
 
+    // An in-place reload takes over an older page's loading flag: that page's
+    // response is dropped as stale and never lowers it. Keep the exact
+    // pagination inherited here so a failed reload can release the flag
+    // without stopping a page load that began after it.
+    const inheritedPagination = get().pagination;
+
     try {
       const sessionPath = session.file_path;
       const start = performance.now();
@@ -550,7 +556,13 @@ export const createMessageSlice: StateCreator<
       } else {
         get().setError({ type: AppErrorType.UNKNOWN, message });
       }
-      set({ isLoadingMessages: false });
+      set({
+        isLoadingMessages: false,
+        ...(inheritedPagination.isLoadingMore &&
+        get().pagination === inheritedPagination
+          ? { pagination: { ...inheritedPagination, isLoadingMore: false } }
+          : {}),
+      });
     }
   },
 
