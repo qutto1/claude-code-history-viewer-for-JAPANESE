@@ -1,5 +1,6 @@
 //! Session loading functions
 
+use super::timestamp_fill::fill_missing_timestamps;
 use crate::commands::stats::session_files;
 use crate::models::{ClaudeMessage, ClaudeSession, MessagePage, RawLogEntry};
 use crate::utils::{extract_project_name, find_line_ranges, find_line_starts};
@@ -1902,9 +1903,7 @@ fn parse_line_simd(
             session_id: log_entry
                 .session_id
                 .unwrap_or_else(|| "unknown-session".to_string()),
-            timestamp: log_entry
-                .timestamp
-                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+            timestamp: log_entry.timestamp.unwrap_or_default(), // filled by fill_missing_timestamps
             message_type: "summary".to_string(),
             content: Some(serde_json::Value::String(summary_text)),
             project_name: None,
@@ -1978,9 +1977,7 @@ fn parse_line_simd(
         session_id: log_entry
             .session_id
             .unwrap_or_else(|| "unknown-session".to_string()),
-        timestamp: log_entry
-            .timestamp
-            .unwrap_or_else(|| Utc::now().to_rfc3339()),
+        timestamp: log_entry.timestamp.unwrap_or_default(), // filled by fill_missing_timestamps
         message_type: log_entry.message_type,
         content: log_entry.message.map(|m| m.content).or(log_entry.content),
         project_name: None,
@@ -2105,6 +2102,12 @@ fn load_all_messages_from_file(session_path: &Path) -> Result<Vec<ClaudeMessage>
 
     // Sort by line number to maintain original order
     messages.sort_by_key(|(line_num, _)| *line_num);
+    let line_at = |i: usize| {
+        let end = line_starts.get(i + 1).map_or(mmap.len(), |&e| e - 1);
+        &mmap[line_starts[i]..end]
+    };
+    let modified = file.metadata().and_then(|m| m.modified()).ok();
+    fill_missing_timestamps(line_starts.len(), line_at, &mut messages, modified);
     Ok(messages.into_iter().map(|(_, msg)| msg).collect())
 }
 
@@ -2555,6 +2558,12 @@ fn load_message_window_from_file(
         .collect();
 
     parsed.sort_by_key(|(line_num, _)| *line_num);
+    let line_at = |i: usize| {
+        let (start, end) = line_ranges[i];
+        &mmap[start..end]
+    };
+    let modified = file.metadata().and_then(|m| m.modified()).ok();
+    fill_missing_timestamps(line_ranges.len(), line_at, &mut parsed, modified);
     let messages: Vec<ClaudeMessage> = parsed.into_iter().map(|(_, msg)| msg).collect();
 
     Ok((messages, total_count, start_idx == 0))
@@ -3043,6 +3052,118 @@ mod tests {
         assert_eq!(page.total_count, 5);
         assert_eq!(page.messages.len(), 3);
         assert!(page.has_more);
+    }
+
+    /// An undated record the viewer still shows (`mode` carries no `timestamp`).
+    fn create_sample_undated_record(session_id: &str) -> String {
+        format!(r#"{{"type":"mode","sessionId":"{session_id}","mode":"normal"}}"#)
+    }
+
+    #[tokio::test]
+    async fn test_undated_message_inherits_previous_timestamp() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = format!(
+            "{}\n{}\n{}\n",
+            create_sample_user_message_at("u1", "s1", "2025-06-26T10:00:00Z", "first"),
+            create_sample_undated_record("s1"),
+            create_sample_user_message_at("u2", "s1", "2025-06-26T11:00:00Z", "second"),
+        );
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+
+        let messages = load_session_messages(file_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+
+        let timestamps: Vec<&str> = messages.iter().map(|m| m.timestamp.as_str()).collect();
+        assert_eq!(
+            timestamps,
+            [
+                "2025-06-26T10:00:00Z",
+                "2025-06-26T10:00:00Z",
+                "2025-06-26T11:00:00Z"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_leading_undated_message_takes_next_timestamp() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = format!(
+            "{}\n{}\n",
+            create_sample_undated_record("s1"),
+            create_sample_user_message_at("u1", "s1", "2025-06-26T10:00:00Z", "first"),
+        );
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+
+        let messages = load_session_messages(file_path.to_string_lossy().to_string())
+            .await
+            .unwrap();
+
+        assert_eq!(messages[0].timestamp, "2025-06-26T10:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn test_paginated_undated_message_looks_before_its_page() {
+        let temp_dir = TempDir::new().unwrap();
+        let content = format!(
+            "{}\n{}\n{}\n",
+            create_sample_user_message_at("u1", "s1", "2025-06-26T10:00:00Z", "first"),
+            create_sample_undated_record("s1"),
+            create_sample_user_message_at("u2", "s1", "2025-06-26T11:00:00Z", "second"),
+        );
+        let file_path = create_test_jsonl_file(&temp_dir, "test.jsonl", &content);
+
+        // offset counts from the end: skip "second", take only the record.
+        let page =
+            load_session_messages_paginated(file_path.to_string_lossy().to_string(), 1, 1, None)
+                .await
+                .unwrap();
+
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].message_type, "mode");
+        assert_eq!(page.messages[0].timestamp, "2025-06-26T10:00:00Z");
+    }
+
+    /// A file with no dated line at all takes its modification time, the same
+    /// value global search gives such a row.
+    #[tokio::test]
+    async fn test_file_without_dated_lines_takes_its_modification_time() {
+        let temp_dir = TempDir::new().unwrap();
+        let project = temp_dir.path().join("projects").join("p");
+        fs::create_dir_all(&project).unwrap();
+        let file_path = project.join("test.jsonl");
+        fs::write(
+            &file_path,
+            r#"{"uuid":"u1","type":"user","sessionId":"s1","message":{"role":"user","content":"undated needle"}}"#,
+        )
+        .unwrap();
+        let mtime = DateTime::parse_from_rfc3339("2025-06-26T10:00:00Z").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(mtime.into())
+            .unwrap();
+        let path = file_path.to_string_lossy().to_string();
+
+        let messages = load_session_messages(path.clone()).await.unwrap();
+        assert_eq!(messages[0].timestamp, "2025-06-26T10:00:00+00:00");
+        let page = load_session_messages_paginated(path, 0, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(page.messages[0].timestamp, messages[0].timestamp);
+        let hits = crate::commands::session::search_messages(
+            temp_dir.path().to_string_lossy().into_owned(),
+            "undated needle".to_string(),
+            serde_json::json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].timestamp, messages[0].timestamp);
     }
 
     #[tokio::test]
