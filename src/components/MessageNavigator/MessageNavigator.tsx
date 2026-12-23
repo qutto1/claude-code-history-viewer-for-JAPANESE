@@ -106,12 +106,19 @@ export const MessageNavigator: React.FC<MessageNavigatorProps> = ({
     return BASE_ENTRY_HEIGHT + estimatedLines * PREVIEW_LINE_HEIGHT;
   }, [entries]);
 
+  // Rows are measured, and a measured size belongs to its message, not its
+  // index, so a load-earlier prepend cannot hand it to another row. Kept
+  // stable across renders: the virtualizer rebuilds every row's measurement
+  // when this function changes.
+  const getItemKey = useCallback((index: number) => entries[index]?.uuid ?? index, [entries]);
+
   // Initialize virtualizer
   const virtualizer = useVirtualizer({
     count: entries.length,
     getScrollElement: () => scrollElementRef.current,
     estimateSize,
     overscan: 5,
+    getItemKey,
   });
 
   const handleEntryClick = useCallback(
@@ -365,7 +372,11 @@ export const MessageNavigator: React.FC<MessageNavigatorProps> = ({
                     } else {
                       entryRefs.current.delete(entry.uuid);
                     }
+                    // Estimates only seed the layout; each row's real height
+                    // replaces its estimate once it renders.
+                    virtualizer.measureElement(element);
                   }}
+                  dataIndex={virtualItem.index}
                   style={{
                     position: "absolute",
                     top: 0,
