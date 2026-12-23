@@ -12,7 +12,8 @@
 //!   `data.transformedContent` is the wrapped version sent to the model
 //!   (we skip it because it duplicates the prompt and bloats the view).
 //! * `assistant.message` — assistant text plus `data.toolRequests[]`, each
-//!   describing a tool call with `toolCallId`, `name`, `arguments`.
+//!   describing a tool call with `toolCallId`, `name`, `arguments`, and
+//!   `data.reasoningText`.
 //! * `tool.execution_start` — informational; we let the assistant message's
 //!   `tool_use` block represent the call.
 //! * `tool.execution_complete` — emitted as a `tool_result` block which is
@@ -110,13 +111,16 @@ pub fn detect_desktop() -> Option<ProviderInfo> {
 
 /// Resolve the Copilot CLI base directory.
 ///
-/// Honours `$COPILOT_CLI_HOME` if it points to an existing directory,
-/// otherwise falls back to `~/.copilot`.
+/// Honours `$COPILOT_HOME`, the variable Copilot itself reads
+/// (`process.env.COPILOT_HOME ?? join(homedir(), ".copilot")`), then
+/// `$COPILOT_CLI_HOME`, which this app read before. Each counts only if it
+/// points to an existing directory; otherwise falls back to `~/.copilot`.
 pub fn get_base_path() -> Option<String> {
-    if let Ok(env) = std::env::var("COPILOT_CLI_HOME") {
-        let path = PathBuf::from(&env);
-        if path.is_dir() {
-            return Some(env);
+    for key in ["COPILOT_HOME", "COPILOT_CLI_HOME"] {
+        if let Ok(env) = std::env::var(key) {
+            if Path::new(&env).is_dir() {
+                return Some(env);
+            }
         }
     }
     let home = crate::utils::home_dir()?;
@@ -921,9 +925,17 @@ fn is_renderable_message_event(event_type: &str, data: Option<&Value>) -> bool {
                     .and_then(Value::as_array)
                     .map(|requests| !requests.is_empty())
                     .unwrap_or(false)
+                || reasoning_text(data).is_some()
         }
         _ => false,
     }
+}
+
+/// Reasoning text of an `assistant.message`, unless blank.
+fn reasoning_text(data: &Value) -> Option<&str> {
+    data.get("reasoningText")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
 }
 
 fn convert_system_message(
@@ -999,6 +1011,10 @@ fn convert_assistant_message(
 
     let mut blocks: Vec<Value> = Vec::new();
 
+    if let Some(reasoning) = reasoning_text(data) {
+        blocks.push(serde_json::json!({ "type": "thinking", "thinking": reasoning }));
+    }
+
     if let Some(text) = data.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             blocks.push(serde_json::json!({ "type": "text", "text": text }));
@@ -1017,10 +1033,7 @@ fn convert_assistant_message(
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let input = req
-                .get("arguments")
-                .cloned()
-                .unwrap_or(Value::Object(serde_json::Map::default()));
+            let input = tool_arguments(&name, req.get("arguments"));
             blocks.push(serde_json::json!({
                 "type": "tool_use",
                 "id": id,
@@ -1074,17 +1087,62 @@ fn convert_assistant_message(
     Some(msg)
 }
 
+/// Arguments of a tool request as an object. A `"custom"` (grammar-based)
+/// tool such as `apply_patch` sends its input as a string; like the Codex
+/// provider, a patch becomes `{"patch": …}` and other text that is not a
+/// JSON object `{"input": …}`.
+fn tool_arguments(name: &str, arguments: Option<&Value>) -> Value {
+    match arguments {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::default()),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed @ Value::Object(_)) => parsed,
+            _ if name == "apply_patch" => serde_json::json!({ "patch": text }),
+            _ => serde_json::json!({ "input": text }),
+        },
+        Some(other) => other.clone(),
+    }
+}
+
+/// A `tool.execution_complete` event as a `tool_result` block. The text is
+/// `result.detailedContent`, which Copilot keeps for display (an edit's
+/// diff), else the model-facing `result.content`, else the 1.0.45-era
+/// `result.text_result_for_llm`; a call without a result shows
+/// `error.message`. A `content` or `error` of another shape is kept as it is.
+/// The call failed when `success` is false or the shell exited non-zero
+/// (`shellExecution.exitCode`), which Copilot records as a success.
 fn build_tool_result_block(data: &Value) -> Option<(String, Value)> {
     let tool_use_id = data
         .get("toolCallId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?
         .to_string();
-    let success = data.get("success").and_then(Value::as_bool).unwrap_or(true);
-    let content = data
-        .get("result")
-        .and_then(|r| r.get("content"))
-        .or_else(|| data.get("error"))
+    let exit_code = data
+        .get("shellExecution")
+        .and_then(|shell| shell.get("exitCode"))
+        .and_then(Value::as_i64);
+    let success =
+        data.get("success").and_then(Value::as_bool).unwrap_or(true) && exit_code.unwrap_or(0) == 0;
+    let result = data.get("result");
+    let error = data.get("error");
+    let result_text = |key: &str| {
+        result
+            .and_then(|r| r.get(key))
+            .filter(|value| value.as_str().is_some_and(|text| !text.is_empty()))
+    };
+    let content = result_text("detailedContent")
+        .or_else(|| result_text("content"))
+        .or_else(|| result_text("text_result_for_llm"))
+        .or_else(|| {
+            result
+                .and_then(|r| r.get("content"))
+                .filter(|value| !value.is_null() && !value.is_string())
+        })
+        .or_else(|| {
+            error
+                .and_then(|e| e.get("message"))
+                .filter(|message| message.is_string())
+        })
+        .or_else(|| error.filter(|e| !e.is_null()))
         .cloned()
         .unwrap_or(Value::String(String::new()));
 
@@ -1195,6 +1253,30 @@ mod tests {
         assert_eq!(info.id, "copilot");
         assert!(info.is_available);
         assert_eq!(info.base_path, tmp.path().to_string_lossy());
+    }
+
+    /// `COPILOT_HOME` is the variable Copilot reads; `COPILOT_CLI_HOME` only
+    /// counts when it names no directory.
+    #[test]
+    #[serial]
+    fn copilot_home_wins_over_copilot_cli_home() {
+        let official = TempDir::new().unwrap();
+        let fallback = TempDir::new().unwrap();
+        let _fallback_guard = EnvVarGuard::set("COPILOT_CLI_HOME", fallback.path());
+
+        {
+            let _official_guard = EnvVarGuard::set("COPILOT_HOME", official.path());
+            assert_eq!(
+                get_base_path().as_deref(),
+                Some(&*official.path().to_string_lossy())
+            );
+        }
+
+        let _official_guard = EnvVarGuard::set("COPILOT_HOME", &official.path().join("missing"));
+        assert_eq!(
+            get_base_path().as_deref(),
+            Some(&*fallback.path().to_string_lossy())
+        );
     }
 
     #[test]
@@ -1463,6 +1545,142 @@ mod tests {
             42
         );
         assert_eq!(assistant.message_id.as_deref(), Some("asst-1"));
+    }
+
+    /// Events as Copilot CLI 1.0.116 writes them, trimmed to the fields the
+    /// reader uses.
+    fn tool_session(root: &Path) -> PathBuf {
+        write_session(
+            root,
+            "cccccccc-cccc-cccc-cccc-cccccccccccc",
+            &[
+                json!({"type": "session.start", "timestamp": "2026-11-26T09:00:00.000Z",
+                    "data": {"sessionId": "cccccccc-cccc-cccc-cccc-cccccccccccc", "selectedModel": "gpt-4o", "context": {"cwd": "/repo"}}}),
+                json!({"type": "user.message", "timestamp": "2026-11-26T09:00:01.000Z",
+                    "data": {"content": "run the steps"}}),
+                json!({"type": "assistant.message", "timestamp": "2026-11-26T09:00:02.000Z",
+                "data": {"messageId": "m1", "content": "", "reasoningText": "Plan: run it.", "toolRequests": [
+                    {"toolCallId": "c1", "name": "bash", "arguments": {"command": "exit 3"}, "type": "function"},
+                    {"toolCallId": "c2", "name": "view", "arguments": {"path": "/nope"}, "type": "function"},
+                    {"toolCallId": "c3", "name": "edit", "arguments": {"path": "a.md"}, "type": "function"},
+                    {"toolCallId": "c4", "name": "apply_patch", "arguments": "*** Begin Patch", "type": "custom"},
+                    {"toolCallId": "c5", "name": "bash", "arguments": "{\"command\":\"ls\"}", "type": "function"},
+                    {"toolCallId": "c6", "name": "grep", "arguments": "needle", "type": "custom"},
+                    {"toolCallId": "c7", "name": "list", "arguments": null, "type": "function"}
+                ]}}),
+                json!({"type": "tool.execution_complete", "timestamp": "2026-11-26T09:00:03.000Z",
+                    "data": {"toolCallId": "c1", "success": true, "shellExecution": {"exitCode": 3},
+                        "result": {"content": "boom\n<shellId: 1 completed with exit code 3>"}}}),
+                json!({"type": "tool.execution_complete", "timestamp": "2026-11-26T09:00:03.100Z",
+                    "data": {"toolCallId": "c2", "success": false, "result": null,
+                        "error": {"message": "Permission denied because no interactive user response was available.", "code": "denied"}}}),
+                json!({"type": "tool.execution_complete", "timestamp": "2026-11-26T09:00:03.200Z",
+                    "data": {"toolCallId": "c3", "success": true,
+                        "result": {"content": "File a.md updated with changes.", "detailedContent": "\ndiff --git a/a.md b/a.md\n-two\n+2"}}}),
+                json!({"type": "tool.execution_complete", "timestamp": "2026-11-26T09:00:03.300Z",
+                    "data": {"toolCallId": "c4", "success": true, "shellExecution": {"exitCode": 0},
+                        "result": {"text_result_for_llm": "patched"}}}),
+                // Shapes without a text or an error message are kept as they are.
+                json!({"type": "tool.execution_complete", "timestamp": "2026-11-26T09:00:03.400Z",
+                    "data": {"toolCallId": "c5", "success": true,
+                        "result": {"content": [{"type": "text", "text": "a.rs"}]}}}),
+                json!({"type": "tool.execution_complete", "timestamp": "2026-11-26T09:00:03.500Z",
+                    "data": {"toolCallId": "c6", "success": false, "error": "no such tool"}}),
+                json!({"type": "assistant.message", "timestamp": "2026-11-26T09:00:08.000Z",
+                    "data": {"messageId": "m2", "content": "", "reasoningText": "Reviewing the diff.", "outputTokens": 12}}),
+                json!({"type": "assistant.message", "timestamp": "2026-11-26T09:00:09.000Z",
+                    "data": {"messageId": "m3", "content": "", "reasoningText": "  "}}),
+            ],
+        )
+    }
+
+    #[test]
+    #[serial]
+    fn reasoning_is_shown_and_a_reasoning_only_reply_counts() {
+        let tmp = TempDir::new().unwrap();
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
+        let _fallback_guard = EnvVarGuard::set("COPILOT_CLI_HOME", tmp.path());
+        let path = tool_session(tmp.path());
+
+        let messages = load_messages(&path.to_string_lossy()).unwrap();
+        // The prompt, the tool-calling reply and the reasoning-only reply;
+        // blank reasoning is no message.
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1].content.as_ref().unwrap()[0],
+            json!({"type": "thinking", "thinking": "Plan: run it."})
+        );
+        assert_eq!(
+            messages[2].content,
+            Some(json!([{"type": "thinking", "thinking": "Reviewing the diff."}]))
+        );
+        assert_eq!(messages[2].model.as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            messages[2].usage.as_ref().and_then(|u| u.output_tokens),
+            Some(12)
+        );
+        // The list counts what is shown.
+        assert_eq!(extract_session_info(&path).unwrap().message_count, 3);
+    }
+
+    #[test]
+    #[serial]
+    fn tool_calls_show_arguments_full_text_errors_and_exit_codes() {
+        let tmp = TempDir::new().unwrap();
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
+        let _fallback_guard = EnvVarGuard::set("COPILOT_CLI_HOME", tmp.path());
+        let path = tool_session(tmp.path());
+
+        let messages = load_messages(&path.to_string_lossy()).unwrap();
+        let blocks = messages[1].content.as_ref().unwrap().as_array().unwrap();
+        let input_of = |id: &str| {
+            blocks
+                .iter()
+                .find(|b| b["type"] == "tool_use" && b["id"] == id)
+                .unwrap()["input"]
+                .clone()
+        };
+        // Content and `is_error`, which is set on failures only.
+        let result_of = |id: &str| {
+            let block = blocks
+                .iter()
+                .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)
+                .unwrap();
+            (block["content"].clone(), block.get("is_error").cloned())
+        };
+        let failed = Some(json!(true));
+
+        assert_eq!(input_of("c1"), json!({"command": "exit 3"}));
+        assert_eq!(input_of("c4"), json!({"patch": "*** Begin Patch"}));
+        assert_eq!(input_of("c5"), json!({"command": "ls"}));
+        assert_eq!(input_of("c6"), json!({"input": "needle"}));
+        assert_eq!(input_of("c7"), json!({}));
+
+        // A shell that exited 3 is a failure though Copilot records success.
+        assert_eq!(
+            result_of("c1"),
+            (
+                json!("boom\n<shellId: 1 completed with exit code 3>"),
+                failed.clone()
+            )
+        );
+        assert_eq!(
+            result_of("c2"),
+            (
+                json!("Permission denied because no interactive user response was available."),
+                failed.clone()
+            )
+        );
+        assert_eq!(
+            result_of("c3"),
+            (json!("\ndiff --git a/a.md b/a.md\n-two\n+2"), None)
+        );
+        assert_eq!(result_of("c4"), (json!("patched"), None));
+        assert_eq!(
+            result_of("c5"),
+            (json!([{"type": "text", "text": "a.rs"}]), None)
+        );
+        assert_eq!(result_of("c6"), (json!("no such tool"), failed));
     }
 
     #[test]
