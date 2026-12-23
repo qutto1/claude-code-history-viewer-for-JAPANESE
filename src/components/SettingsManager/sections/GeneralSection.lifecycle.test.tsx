@@ -51,4 +51,11 @@ describe("GeneralSection model retirement warning", () => {
     // Switching away from the retired id stays available.
     expect(screen.getByRole("button", { name: /settingsManager\.general\.modelSwitch/ })).toBeTruthy();
   });
+
+  it("announces an upcoming reroute", () => {
+    renderWithModel("gemini-4-argon");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "settingsManager.general.modelRetiringRouted gemini-4-carbon"
+    );
+  });
 });

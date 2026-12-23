@@ -59,4 +59,11 @@ describe("ModelLifecycleBadge", () => {
     expect(badge.getAttribute("aria-label")).toContain(hint);
     expect(badge.className).toContain("bg-amber-500/10");
   });
+
+  it("announces an upcoming reroute before the date", () => {
+    vi.setSystemTime(new Date(2026, 11, 8, 12));
+    render(<ModelLifecycleBadge model="gemini-4-argon" />);
+    const hint = screen.getByText("retires 2026-12-15").getAttribute("title") ?? "";
+    expect(hint).toContain("will send requests for this model to gemini-4-carbon");
+  });
 });
