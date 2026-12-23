@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
-use uuid::Uuid;
 
 /// Initial buffer capacity for JSON parsing (4KB covers most messages)
 const PARSE_BUFFER_INITIAL_CAPACITY: usize = 4096;
@@ -370,9 +369,9 @@ fn search_in_file(
         }
 
         let claude_message = ClaudeMessage {
-            uuid: log_entry
-                .uuid
-                .unwrap_or_else(|| format!("{}-line-{}", Uuid::new_v4(), line_num + 1)),
+            uuid: log_entry.uuid.unwrap_or_else(|| {
+                super::load::derived_message_id(file_path, *start, &mmap[*start..*end])
+            }),
             parent_uuid: log_entry.parent_uuid,
             session_id: log_entry
                 .session_id

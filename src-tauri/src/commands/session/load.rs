@@ -13,7 +13,6 @@ use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use uuid::Uuid;
 
 /// Cache entry for a single session file (supports incremental parsing)
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -1741,12 +1740,42 @@ fn load_project_sessions_blocking(
     sessions
 }
 
-/// Parse a single line into `ClaudeMessage` (with line number)
+/// A stable id for a record written without a `uuid` (`mode`, `cost-state`,
+/// ...). Every reader derives the same one, so a search hit on such a row can
+/// be located and a reload does not see a change.
+///
+/// `start` is the byte offset of the line: the readers number lines
+/// differently around blank ones, but agree on byte positions. `raw` is the
+/// original line, before `simd_json` unescapes it in place; its content keeps
+/// a stale id from naming whatever was later written at the same offset. The
+/// file name tells the files of a continuation chain apart without depending
+/// on how the project's path is spelled.
+pub(super) fn derived_message_id(path: &Path, start: usize, raw: &[u8]) -> String {
+    // The whole-file loader keeps the final newline until another row
+    // arrives; the other readers always omit the delimiter.
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+
+    // FNV-1a: no dependency, and the same value in every build, which the
+    // standard library's hasher does not promise.
+    let hash = name
+        .iter()
+        .chain(&[0])
+        .chain(raw)
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("cchv-line-{start}-{hash:016x}")
+}
+
+/// Parse a single line into `ClaudeMessage`. `fallback_id` names a line that
+/// carries no `uuid` (see [`derived_message_id`]).
 #[allow(dead_code)] // Keep for fallback and tests
 fn parse_line_to_message(
-    line_num: usize,
     line: &str,
     include_summary: bool,
+    fallback_id: impl FnOnce() -> String,
 ) -> Option<ClaudeMessage> {
     if line.trim().is_empty() {
         return None;
@@ -1764,7 +1793,7 @@ fn parse_line_to_message(
             return None;
         }
         let summary_text = log_entry.summary?;
-        let uuid = log_entry.uuid.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let uuid = log_entry.uuid.unwrap_or_else(fallback_id);
 
         return Some(ClaudeMessage {
             uuid,
@@ -1813,9 +1842,7 @@ fn parse_line_to_message(
         return None;
     }
 
-    let uuid = log_entry
-        .uuid
-        .unwrap_or_else(|| format!("{}-line-{}", Uuid::new_v4(), line_num + 1));
+    let uuid = log_entry.uuid.unwrap_or_else(fallback_id);
 
     let (role, message_id, model, stop_reason, usage) = if let Some(ref msg) = log_entry.message {
         (
@@ -1872,11 +1899,12 @@ fn parse_line_to_message(
 }
 
 /// Parse a single line using simd-json for faster parsing
-/// Returns None if the line is empty or fails to parse
+/// Returns None if the line is empty or fails to parse. `fallback_id` names a
+/// line that carries no `uuid` (see [`derived_message_id`]).
 fn parse_line_simd(
-    line_num: usize,
     line: &mut [u8],
     include_summary: bool,
+    fallback_id: impl FnOnce() -> String,
 ) -> Option<ClaudeMessage> {
     if line
         .iter()
@@ -1898,7 +1926,7 @@ fn parse_line_simd(
             return None;
         }
         let summary_text = log_entry.summary?;
-        let uuid = log_entry.uuid.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let uuid = log_entry.uuid.unwrap_or_else(fallback_id);
 
         return Some(ClaudeMessage {
             uuid,
@@ -1945,9 +1973,7 @@ fn parse_line_simd(
         return None;
     }
 
-    let uuid = log_entry
-        .uuid
-        .unwrap_or_else(|| format!("{}-line-{}", Uuid::new_v4(), line_num + 1));
+    let uuid = log_entry.uuid.unwrap_or_else(fallback_id);
 
     let (role, message_id, model, stop_reason, usage, extracted_tool_use) =
         if let Some(ref msg) = log_entry.message {
@@ -2089,7 +2115,8 @@ fn load_all_messages_from_file(session_path: &Path) -> Result<Vec<ClaudeMessage>
             // Create a mutable copy for simd-json (it requires mutable slice)
             let mut line_bytes = mmap[start..end].to_vec();
 
-            parse_line_simd(line_num, &mut line_bytes, false)
+            let fallback_id = || derived_message_id(session_path, start, &mmap[start..end]);
+            parse_line_simd(&mut line_bytes, false, fallback_id)
                 .filter(|msg| {
                     if is_system_message_type(&msg.message_type) {
                         return false;
@@ -2474,7 +2501,8 @@ pub fn get_session_message_offset(
     message_uuid: String,
     exclude_sidechain: Option<bool>,
 ) -> Result<Option<usize>, String> {
-    let file = session_files::open_regular_file(Path::new(&session_path))
+    let path = Path::new(&session_path);
+    let file = session_files::open_regular_file(path)
         .map_err(|e| format!("Failed to open session file: {e}"))?;
 
     // SAFETY: We're only reading the file, and the file handle is kept open
@@ -2512,7 +2540,11 @@ pub fn get_session_message_offset(
             continue;
         }
 
-        if classifier.uuid.as_deref() == Some(message_uuid.as_str()) {
+        let is_target = classifier.uuid.map_or_else(
+            || derived_message_id(path, start, line) == message_uuid,
+            |uuid| uuid == message_uuid,
+        );
+        if is_target {
             return Ok(Some(newer_visible));
         }
         newer_visible += 1;
@@ -2572,7 +2604,8 @@ fn load_message_window_from_file(
         .filter_map(|&range_idx| {
             let (start, end) = line_ranges[range_idx];
             let mut line_bytes = mmap[start..end].to_vec();
-            let msg = parse_line_simd(range_idx, &mut line_bytes, false)?;
+            let fallback_id = || derived_message_id(session_path, start, &mmap[start..end]);
+            let msg = parse_line_simd(&mut line_bytes, false, fallback_id)?;
             Some((range_idx, msg))
         })
         .collect();
@@ -4219,6 +4252,102 @@ mod tests {
         assert_eq!(result2.len(), 1);
         assert_eq!(result2[0].message_count, 4); // 2 original + 2 appended
         assert_eq!(result2[0].last_message_time, "2025-06-26T10:03:00Z");
+    }
+
+    /// Records Claude Code writes without a uuid carry the same id through the
+    /// full loader, the pages, global search and `get_session_message_offset`,
+    /// so a search hit on one can be opened and a refresh does not see a change.
+    #[tokio::test]
+    async fn test_rows_without_uuid_keep_one_id_across_readers() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("projects").join("p");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("test.jsonl");
+        let path = file.to_string_lossy().into_owned();
+        // A blank line (the readers number lines differently around it), CRLF
+        // endings, an escaped prompt and a duplicate row.
+        let mode = r#"{"type":"mode","sessionId":"s","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let side = r#"{"type":"assistant","sessionId":"s","isSidechain":true,"message":{"role":"assistant","content":"child"}}"#;
+        let user = r#"{"type":"user","sessionId":"s","uuid":null,"message":{"role":"user","content":"stable needle\n한글"}}"#;
+        let cost = r#"{"type":"cost-state","sessionId":"s","timestamp":"2026-01-01T00:01:00Z"}"#;
+        let body = format!("{mode}\r\n\n{side}\n{user}\n{mode}\r\n{cost}");
+        fs::write(&file, &body).unwrap();
+
+        let full = load_session_messages(path.clone()).await.unwrap();
+        assert_eq!(full.len(), 5);
+        let again = load_session_messages(path.clone()).await.unwrap();
+        for (first, second) in full.iter().zip(&again) {
+            assert_eq!(first.uuid, second.uuid);
+        }
+        assert_ne!(full[0].uuid, full[3].uuid);
+        for (i, row) in full.iter().rev().enumerate() {
+            let page = load_session_messages_paginated(path.clone(), i, 1, None)
+                .await
+                .unwrap();
+            assert_eq!(page.messages[0].uuid, row.uuid);
+            assert_eq!(
+                get_session_message_offset(path.clone(), row.uuid.clone(), None).unwrap(),
+                Some(i)
+            );
+        }
+        assert_eq!(
+            get_session_message_offset(path.clone(), full[1].uuid.clone(), Some(true)).unwrap(),
+            None
+        );
+        assert_eq!(
+            get_session_message_offset(path.clone(), full[0].uuid.clone(), Some(true)).unwrap(),
+            Some(3)
+        );
+
+        let hits = crate::commands::session::search_messages(
+            dir.path().to_string_lossy().into_owned(),
+            "stable needle".to_string(),
+            serde_json::json!({}),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uuid, full[2].uuid);
+
+        // The final delimiter appears once the writer appends another row.
+        for ending in ["\n", "\r\n", "\n{\"type\":\"mode\",\"sessionId\":\"s\"}\n"] {
+            fs::write(&file, format!("{body}{ending}")).unwrap();
+            let grown = load_session_messages(path.clone()).await.unwrap();
+            assert_eq!(grown[4].uuid, full[4].uuid);
+        }
+
+        // A stale id must not open a row whose content changed in place.
+        fs::write(&file, body.replace("stable needle", "edited needle")).unwrap();
+        assert_eq!(
+            get_session_message_offset(path, full[2].uuid.clone(), None).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rows_without_uuid_differ_between_files() {
+        let temp = TempDir::new().unwrap();
+        let raw = r#"{"type":"mode","sessionId":"s","timestamp":"2026-01-01T00:00:00Z"}"#;
+        let a = create_test_jsonl_file(&temp, "a.jsonl", raw);
+        let b = create_test_jsonl_file(&temp, "b.jsonl", raw);
+        let a = a.to_string_lossy().into_owned();
+        let b = b.to_string_lossy().into_owned();
+
+        let first = load_session_messages(a.clone()).await.unwrap().remove(0);
+        let second = load_session_messages(b.clone()).await.unwrap().remove(0);
+
+        assert_ne!(first.uuid, second.uuid);
+        assert_eq!(
+            get_session_message_offset(a, first.uuid.clone(), None).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            get_session_message_offset(b, first.uuid, None).unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
