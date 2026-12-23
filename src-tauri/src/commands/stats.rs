@@ -1094,6 +1094,10 @@ fn context_tier_min_tokens(model_name: &str, context_tokens: u64) -> u64 {
         "gpt-6.1-sol",
         "gpt-6-luna",
         "gpt-6-astra",
+        "gpt-6-cyber",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
     ]
     .into_iter()
     .any(matches_model)
@@ -9325,6 +9329,16 @@ mod tests {
         assert_eq!(context_tier_min_tokens("gpt-6.1-sol", 272_001), 272_001);
         assert_eq!(context_tier_min_tokens("gpt-6-luna", 272_001), 272_001);
         assert_eq!(context_tier_min_tokens("gpt-6-astra", 272_001), 272_001);
+        let untiered: Vec<_> = [
+            "gpt-6-cyber",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+        ]
+        .into_iter()
+        .filter(|model| context_tier_min_tokens(model, 272_001) != 272_001)
+        .collect();
+        assert_eq!(untiered, Vec::<&str>::new());
         assert_eq!(context_tier_min_tokens("grok-4.7", 200_001), 200_001);
 
         let model_key = model_usage_key("gpt-5.6-terra", Some("priority"));
