@@ -11,7 +11,7 @@ export type SelectedSearchProject = Pick<ClaudeProject, "provider" | "path">;
  * Providers whose search results carry the same opaque path as the project
  * list. The others report a folder name at most.
  */
-const PROJECT_PATH_PROVIDERS: readonly ProviderId[] = ["claude", "codex"];
+const PROJECT_PATH_PROVIDERS: readonly ProviderId[] = ["claude", "codex", "copilot"];
 
 export interface SearchFilterState {
     /** Null searches every project. */

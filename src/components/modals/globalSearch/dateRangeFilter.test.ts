@@ -265,10 +265,11 @@ describe("buildSearchFilters", () => {
         });
     });
 
-    it("selects Claude and Codex projects by exact path", () => {
+    it("selects Claude, Codex and Copilot projects by exact path", () => {
         for (const selectedProject of [
             { path: "/home/me/.claude/projects/-work-app" },
             { provider: "codex" as const, path: "codex:///work/app" },
+            { provider: "copilot" as const, path: "copilot://eyJhY3R1YWwiOiIvdyJ9" },
         ]) {
             expect(buildSearchFilters({ ...base, selectedProject, dateFilter: noDate }, NOW).filters).toEqual({
                 projectPaths: [selectedProject.path],
