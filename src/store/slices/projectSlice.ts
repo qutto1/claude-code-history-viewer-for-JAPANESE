@@ -632,7 +632,7 @@ export const createProjectSlice: StateCreator<
         ) ?? null;
 
         if (refreshedSession) {
-          await get().selectSession(refreshedSession);
+          await get().selectSession(refreshedSession, { reloadReason: "refresh" });
         } else {
           set({
             selectedSession: null,

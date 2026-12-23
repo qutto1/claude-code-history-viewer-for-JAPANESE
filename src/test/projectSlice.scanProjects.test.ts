@@ -608,7 +608,7 @@ describe("projectSlice scanProjects", () => {
     expect(store.getState().activeProviders).toEqual(["claude"]);
     expect(store.getState().selectedProject).toEqual(refreshedProject);
     expect(store.getState().sessions).toEqual([refreshedSession]);
-    expect(store.getState().selectSession).toHaveBeenCalledWith(refreshedSession);
+    expect(store.getState().selectSession).toHaveBeenCalledWith(refreshedSession, { reloadReason: "refresh" });
     expect(store.getState().isRefreshingAllConversations).toBe(false);
   });
 
@@ -660,7 +660,7 @@ describe("projectSlice scanProjects", () => {
 
     await store.getState().refreshAllConversations();
 
-    expect(store.getState().selectSession).toHaveBeenCalledWith(refreshedSession);
+    expect(store.getState().selectSession).toHaveBeenCalledWith(refreshedSession, { reloadReason: "refresh" });
     expect(selectedAtSelectSession).toHaveLength(1);
     expect(selectedAtSelectSession[0]?.file_path).toBe(selectedSession.file_path);
   });
@@ -731,7 +731,7 @@ describe("projectSlice scanProjects", () => {
         filePath: pagedSession.file_path,
         excludeSidechain: true,
       });
-      expect(store.getState().selectSession).toHaveBeenCalledWith(refreshedPagedSession);
+      expect(store.getState().selectSession).toHaveBeenCalledWith(refreshedPagedSession, { reloadReason: "refresh" });
       expect(store.getState().selectedSession).toEqual(refreshedPagedSession);
       expect(store.getState().sessions).toEqual([firstPageSession, refreshedPagedSession]);
       // Pagination still continues from page 1.

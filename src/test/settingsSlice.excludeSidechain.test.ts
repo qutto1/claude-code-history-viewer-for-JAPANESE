@@ -50,8 +50,22 @@ describe("setExcludeSidechain", () => {
     expect(store.getState().excludeSidechain).toBe(true);
     expect(store.getState().selectProject).not.toHaveBeenCalled();
     expect(store.getState().reloadProjectSessions).toHaveBeenCalledWith(project);
-    expect(store.getState().selectSession).toHaveBeenCalledWith(session);
+    expect(store.getState().selectSession).toHaveBeenCalledWith(session, {
+      reloadReason: "filter",
+    });
     // Still selected when selectSession runs => it is an in-place reload.
     expect(selectedAtSelectSession).toEqual([session]);
+  });
+});
+
+describe("setShowSystemMessages", () => {
+  it("reloads the selected session as a filter change, not as new writes", () => {
+    const { store } = createTestStore();
+
+    store.getState().setShowSystemMessages(true);
+
+    expect(store.getState().selectSession).toHaveBeenCalledWith(session, {
+      reloadReason: "filter",
+    });
   });
 });

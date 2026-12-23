@@ -114,6 +114,7 @@ export interface AppStoreState {
 
   // Message state
   messages: ClaudeMessage[];
+  messageUpdateKind: import("./messageSlice").MessageUpdateKind;
   pagination: PaginationState;
   isLoadingMessages: boolean;
   isLoadingTokenStats: boolean;
@@ -266,7 +267,7 @@ export interface AppStoreActions {
   // Message actions
   selectSession: (
     session: ClaudeSession,
-    options?: import("@/utils/webuiDeepLink").WebUINavigationOptions,
+    options?: import("./messageSlice").SelectSessionOptions,
   ) => Promise<void>;
   loadMoreMessages: () => Promise<void>;
   ensureMessageLoaded: (uuid: string) => Promise<boolean>;

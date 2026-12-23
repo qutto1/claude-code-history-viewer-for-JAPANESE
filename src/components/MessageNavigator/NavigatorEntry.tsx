@@ -25,6 +25,8 @@ interface NavigatorEntryProps {
   onNavigate: (event: React.KeyboardEvent<HTMLButtonElement>) => void;
   registerRef: (element: HTMLButtonElement | null) => void;
   style?: React.CSSProperties;
+  /** The virtualizer reads this via `measureElement`'s `indexFromElement` to measure the row. */
+  dataIndex?: number;
 }
 
 interface KindStyle {
@@ -55,6 +57,7 @@ export const NavigatorEntry = React.memo<NavigatorEntryProps>(({
   onNavigate,
   registerRef,
   style,
+  dataIndex,
 }) => {
   const { t } = useTranslation();
   const handleClick = useCallback(() => onClick(entry.uuid), [onClick, entry.uuid]);
@@ -72,6 +75,7 @@ export const NavigatorEntry = React.memo<NavigatorEntryProps>(({
     <button
       type="button"
       ref={registerRef}
+      data-index={dataIndex}
       tabIndex={isFocused ? 0 : -1}
       className={cn(
         "w-full text-left px-3 py-2 cursor-pointer border-l-2 transition-colors outline-none",

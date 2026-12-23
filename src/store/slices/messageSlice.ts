@@ -49,8 +49,20 @@ import {
 /** Pagination state for project token stats */
 export type ProjectTokenStatsPagination = ProjectTokenStatsPaginationState;
 
+/** The operation that committed the current source-message window. */
+export type MessageUpdateKind = "replace" | "prepend" | "tail-refresh";
+
+/** Why the open session is being loaded again in place. */
+export type ReloadReason = "watcher" | "filter" | "refresh";
+
+export interface SelectSessionOptions extends WebUINavigationOptions {
+  /** Only a watcher or refresh reload may live-follow new writes. */
+  reloadReason?: ReloadReason;
+}
+
 export interface MessageSliceState {
   messages: ClaudeMessage[];
+  messageUpdateKind: MessageUpdateKind;
   pagination: PaginationState;
   isLoadingMessages: boolean;
   isLoadingTokenStats: boolean;
@@ -71,7 +83,7 @@ export interface MessageSliceState {
 export interface MessageSliceActions {
   selectSession: (
     session: ClaudeSession,
-    options?: WebUINavigationOptions,
+    options?: SelectSessionOptions,
   ) => Promise<void>;
   /** Load the next (older) page of the current session and prepend it. */
   loadMoreMessages: () => Promise<void>;
@@ -164,6 +176,7 @@ const areMessagesEquivalent = (
 
 const initialMessageState: MessageSliceState = {
   messages: [],
+  messageUpdateKind: "replace",
   pagination: { ...INITIAL_PAGINATION },
   isLoadingMessages: false,
   isLoadingTokenStats: false,
@@ -377,6 +390,7 @@ export const createMessageSlice: StateCreator<
 
         set({
           messages: fresh.length > 0 ? [...fresh, ...existing] : existing,
+          messageUpdateKind: "prepend",
           pagination: {
             currentOffset: page.next_offset,
             pageSize: MESSAGE_PAGE_SIZE,
@@ -434,6 +448,7 @@ export const createMessageSlice: StateCreator<
       clearSearchIndex();
       set({
         messages: [],
+        messageUpdateKind: "replace",
         pagination: { ...INITIAL_PAGINATION },
         isLoadingMessages: true,
         subagentSessions: [],
@@ -463,6 +478,12 @@ export const createMessageSlice: StateCreator<
     // The session file may have changed (or the session did) — the cached
     // full-session fetch is no longer trustworthy either way.
     fullSessionCache = null;
+
+    // An in-place reload takes over an older page's loading flag: that page's
+    // response is dropped as stale and never lowers it. Keep the exact
+    // pagination inherited here so a failed reload can release the flag
+    // without stopping a page load that began after it.
+    const inheritedPagination = get().pagination;
 
     try {
       const sessionPath = session.file_path;
@@ -497,6 +518,11 @@ export const createMessageSlice: StateCreator<
 
       // Apply system message filter (client-side; window-local)
       const filteredMessages = applySystemMessageFilter(windowMessages);
+      const messageUpdateKind: MessageUpdateKind =
+        isInPlaceReload &&
+        (options?.reloadReason === "watcher" || options?.reloadReason === "refresh")
+          ? "tail-refresh"
+          : "replace";
 
       const duration = performance.now() - start;
       if (import.meta.env.DEV) {
@@ -514,13 +540,14 @@ export const createMessageSlice: StateCreator<
       };
 
       if (isInPlaceReload && areMessagesEquivalent(get().messages, filteredMessages)) {
-        set({ isLoadingMessages: false, pagination: nextPagination });
+        set({ isLoadingMessages: false, pagination: nextPagination, messageUpdateKind });
         return;
       }
 
       // Update state first to allow UI to render immediately
       set({
         messages: filteredMessages,
+        messageUpdateKind,
         pagination: nextPagination,
         isLoadingMessages: false,
       });
@@ -550,7 +577,13 @@ export const createMessageSlice: StateCreator<
       } else {
         get().setError({ type: AppErrorType.UNKNOWN, message });
       }
-      set({ isLoadingMessages: false });
+      set({
+        isLoadingMessages: false,
+        ...(inheritedPagination.isLoadingMore &&
+        get().pagination === inheritedPagination
+          ? { pagination: { ...inheritedPagination, isLoadingMore: false } }
+          : {}),
+      });
     }
   },
 

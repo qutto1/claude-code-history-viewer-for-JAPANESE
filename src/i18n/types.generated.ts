@@ -5,8 +5,8 @@
  * 직접 수정하지 마세요.
  *
  * 생성 명령: pnpm run generate:i18n-types
- * 생성 시간: 2026-11-25T00:12:00.163Z
- * 총 키 개수: 2042
+ * 생성 시간: 2026-12-23T16:30:41.668Z
+ * 총 키 개수: 2046
  * Namespace 수: 11
  */
 
@@ -40,7 +40,7 @@ export type I18nNamespace =
   | 'recentEdits';
 
 /**
- * common namespace의 번역 키 (207개)
+ * common namespace의 번역 키 (209개)
  * 파일: locales/{lang}/common.json
  */
 export type CommonKeys =
@@ -115,9 +115,11 @@ export type CommonKeys =
   | 'common.modelLifecycle.replacement'
   | 'common.modelLifecycle.retired'
   | 'common.modelLifecycle.retiredHint'
+  | 'common.modelLifecycle.retiredRoutedHint'
   | 'common.modelLifecycle.retiredShort'
   | 'common.modelLifecycle.retiring'
   | 'common.modelLifecycle.retiringHint'
+  | 'common.modelLifecycle.retiringRoutedHint'
   | 'common.modelLifecycle.retiringShort'
   | 'common.noDataAvailable'
   | 'common.ok'
@@ -732,7 +734,7 @@ export type SessionKeys =
   | 'sessionPicker.title';
 
 /**
- * settings namespace의 번역 키 (558개)
+ * settings namespace의 번역 키 (560개)
  * 파일: locales/{lang}/settings.json
  */
 export type SettingsKeys =
@@ -967,7 +969,9 @@ export type SettingsKeys =
   | 'settingsManager.general.modelLanguage'
   | 'settingsManager.general.modelReplacement'
   | 'settingsManager.general.modelRetired'
+  | 'settingsManager.general.modelRetiredRouted'
   | 'settingsManager.general.modelRetiring'
+  | 'settingsManager.general.modelRetiringRouted'
   | 'settingsManager.general.modelSwitch'
   | 'settingsManager.general.outputStyle'
   | 'settingsManager.general.outputStyleDesc'
@@ -2544,9 +2548,11 @@ export type TranslationKey =
   | 'common.modelLifecycle.replacement'
   | 'common.modelLifecycle.retired'
   | 'common.modelLifecycle.retiredHint'
+  | 'common.modelLifecycle.retiredRoutedHint'
   | 'common.modelLifecycle.retiredShort'
   | 'common.modelLifecycle.retiring'
   | 'common.modelLifecycle.retiringHint'
+  | 'common.modelLifecycle.retiringRoutedHint'
   | 'common.modelLifecycle.retiringShort'
   | 'common.noDataAvailable'
   | 'common.ok'
@@ -3614,7 +3620,9 @@ export type TranslationKey =
   | 'settingsManager.general.modelLanguage'
   | 'settingsManager.general.modelReplacement'
   | 'settingsManager.general.modelRetired'
+  | 'settingsManager.general.modelRetiredRouted'
   | 'settingsManager.general.modelRetiring'
+  | 'settingsManager.general.modelRetiringRouted'
   | 'settingsManager.general.modelSwitch'
   | 'settingsManager.general.outputStyle'
   | 'settingsManager.general.outputStyleDesc'

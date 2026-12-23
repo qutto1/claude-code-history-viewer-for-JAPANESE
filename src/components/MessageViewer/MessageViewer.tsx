@@ -113,6 +113,43 @@ const SubagentSessionsPanel = memo(function SubagentSessionsPanel({
   );
 });
 
+/** "Back to parent session" bar of a subagent transcript; shown whenever a parent is on the stack. */
+const SubagentBreadcrumb = memo(function SubagentBreadcrumb({
+  sessionLabel,
+  onBack,
+}: {
+  sessionLabel: string | undefined;
+  onBack: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const label = t("renderers.agentTool.backToParent", { defaultValue: "Back to parent session" });
+
+  return (
+    <div className={cn(
+      "flex items-center gap-2 px-4 py-2 border-b",
+      "bg-primary/5 border-primary/20",
+    )}>
+      <button
+        type="button"
+        onClick={() => void onBack()}
+        className={cn(
+          "inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md",
+          "bg-primary/10 text-primary hover:bg-primary/20 transition-colors",
+        )}
+        aria-label={label}
+      >
+        <ArrowLeft className="w-3.5 h-3.5" />
+        {label}
+      </button>
+      <ChevronRight className="w-3.5 h-3.5 text-muted-foreground" />
+      <span className="text-xs text-muted-foreground flex items-center gap-1">
+        <Bot className="w-3.5 h-3.5" />
+        {sessionLabel}
+      </span>
+    </div>
+  );
+});
+
 export const MessageViewer: React.FC<MessageViewerProps> = ({
   messages,
   isLoading,
@@ -168,6 +205,7 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     // 메시지 로딩 상태 — 로딩 스피너 표시 조건
     isLoadingMessages,
     setActiveSessionNearBottom,
+    messageUpdateKind,
   } = useAppStore();
 
   // Session minimap: combines the settings switch, Capture Mode, and the md
@@ -188,6 +226,9 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     () => messages.some((msg) => msg.type !== "user" && msg.type !== "assistant"),
     [messages],
   );
+
+  // Follow source writes, not display-filter/group expansion or virtual-row count.
+  const messageUuids = useMemo(() => messages.map((message) => message.uuid), [messages]);
 
   // Apply role + content type filters
   const displayMessages = useMemo(
@@ -615,7 +656,8 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
     scrollElementReady,
     targetMessageUuid,
     onNearBottomChange: setActiveSessionNearBottom,
-    firstItemKey: messages[0]?.uuid ?? null,
+    messageUuids,
+    messageUpdateKind,
   });
 
   // ─── Load-earlier (chat-style message pagination) ──────────────────────
@@ -821,11 +863,11 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
   // isSessionTransitioning 의존 제거: scrollReadyForSessionId는 messagesLength>0 일 때만 세팅되어
   // 빈 세션에서 영구 true가 되는 회귀를 유발.
   if (messages.length === 0) {
-    return (
+    const emptyState = (
       <LoadingState
         isLoading={false}
         isEmpty={true}
-        className="flex-1 h-full"
+        className={isInSubagent ? "flex-1 min-h-0" : "flex-1 h-full"}
         emptyComponent={
           <div className="flex flex-col items-center justify-center text-muted-foreground h-full">
             <div className="mb-4">
@@ -840,6 +882,17 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
           </div>
         }
       />
+    );
+    if (!isInSubagent) return emptyState;
+    // An empty subagent transcript still offers the way back to its parent.
+    return (
+      <div className="relative flex-1 h-full flex flex-col min-h-0">
+        <SubagentBreadcrumb
+          sessionLabel={selectedSession?.summary ?? selectedSession?.actual_session_id}
+          onBack={navigateBackToParent}
+        />
+        {emptyState}
+      </div>
     );
   }
 
@@ -1071,29 +1124,11 @@ export const MessageViewer: React.FC<MessageViewerProps> = ({
       )}
 
       {/* SubAgent: Back to parent breadcrumb */}
-      {parentSessionStack.length > 0 && (
-        <div className={cn(
-          "flex items-center gap-2 px-4 py-2 border-b",
-          "bg-primary/5 border-primary/20",
-        )}>
-          <button
-            type="button"
-            onClick={() => void navigateBackToParent()}
-            className={cn(
-              "inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md",
-              "bg-primary/10 text-primary hover:bg-primary/20 transition-colors",
-            )}
-            aria-label={t("renderers.agentTool.backToParent", { defaultValue: "Back to parent session" })}
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            {t("renderers.agentTool.backToParent", { defaultValue: "Back to parent session" })}
-          </button>
-          <ChevronRight className="w-3.5 h-3.5 text-muted-foreground" />
-          <span className="text-xs text-muted-foreground flex items-center gap-1">
-            <Bot className="w-3.5 h-3.5" />
-            {selectedSession?.summary ?? selectedSession?.actual_session_id}
-          </span>
-        </div>
+      {isInSubagent && (
+        <SubagentBreadcrumb
+          sessionLabel={selectedSession?.summary ?? selectedSession?.actual_session_id}
+          onBack={navigateBackToParent}
+        />
       )}
 
       {/* SubAgent sessions panel — collapsible (접힘 상태는 MessageViewer에 lift됨) */}

@@ -8,7 +8,7 @@
  * - fetchFullSessionMessages returns the complete session and caches per key
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { create } from "zustand";
 import type {
   ClaudeMessage,
@@ -153,6 +153,26 @@ const installBackend = (backend: ReturnType<typeof makeBackend>) => {
   );
 };
 
+type Page = ReturnType<ReturnType<typeof makeBackend>["page"]>;
+
+/** Hold the next page response until the test settles it. */
+const deferNextPage = () => {
+  let release!: (page: Page) => void;
+  let fail!: (error: Error) => void;
+  const pending = new Promise<Page>((resolve, reject) => {
+    release = resolve;
+    fail = reject;
+  });
+  mockApi.mockImplementationOnce((cmd: string) => {
+    expect(cmd).toBe("load_provider_messages_paginated");
+    return pending;
+  });
+  return { release, fail };
+};
+
+/** loadMoreMessages queues its fetch on the older-page promise chain. */
+const flushQueuedPageRequest = () => Promise.resolve();
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -163,6 +183,9 @@ describe("messageSlice — chat-style pagination", () => {
     mockToastError.mockReset();
     delete (window as typeof window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     window.history.replaceState({}, "", "/");
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("writes the selected session to the WebUI URL", async () => {
@@ -250,6 +273,164 @@ describe("messageSlice — chat-style pagination", () => {
 
     const uuids = store.getState().messages.map((m) => m.uuid);
     expect(new Set(uuids).size).toBe(uuids.length); // no duplicates
+  });
+
+  it("can page again after an in-place reload fails over an older page", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+    const before = store.getState();
+
+    const olderPage = deferNextPage();
+    const older = store.getState().loadMoreMessages();
+    await flushQueuedPageRequest();
+    const reloadPage = deferNextPage();
+    const reload = store.getState().selectSession(makeSession());
+
+    // The reload supersedes the older page, so that response is dropped
+    // without lowering the flag it raised.
+    olderPage.release(
+      makeBackend(500).page({ offset: MESSAGE_PAGE_SIZE, limit: MESSAGE_PAGE_SIZE }),
+    );
+    await older;
+    expect(store.getState().pagination.isLoadingMore).toBe(true);
+
+    reloadPage.fail(new Error("controlled reload failure"));
+    await reload;
+    expect(store.getState().messages).toBe(before.messages);
+    expect(store.getState().pagination).toEqual(before.pagination);
+
+    await store.getState().loadMoreMessages();
+    expect(store.getState().messages).toHaveLength(MESSAGE_PAGE_SIZE * 2);
+    expect(store.getState().pagination).toMatchObject({
+      currentOffset: MESSAGE_PAGE_SIZE * 2,
+      isLoadingMore: false,
+    });
+  });
+
+  it("a failed reload does not stop an older page begun after it", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+
+    const reloadPage = deferNextPage();
+    const reload = store.getState().selectSession(makeSession());
+    const olderPage = deferNextPage();
+    const older = store.getState().loadMoreMessages();
+    await flushQueuedPageRequest();
+    const paging = store.getState().pagination;
+    expect(paging.isLoadingMore).toBe(true);
+
+    reloadPage.fail(new Error("controlled reload failure"));
+    await reload;
+    expect(store.getState().pagination).toBe(paging);
+
+    olderPage.release(
+      makeBackend(500).page({ offset: MESSAGE_PAGE_SIZE, limit: MESSAGE_PAGE_SIZE }),
+    );
+    await older;
+    expect(store.getState().messages).toHaveLength(MESSAGE_PAGE_SIZE * 2);
+    expect(store.getState().pagination.isLoadingMore).toBe(false);
+  });
+
+  it("a stale failed reload does not unlock a newer reload of the same pagination", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+
+    const olderPage = deferNextPage();
+    const older = store.getState().loadMoreMessages();
+    await flushQueuedPageRequest();
+    const firstPage = deferNextPage();
+    const first = store.getState().selectSession(makeSession());
+    const secondPage = deferNextPage();
+    const second = store.getState().selectSession(makeSession());
+
+    firstPage.fail(new Error("controlled reload failure"));
+    await first;
+    expect(store.getState().pagination.isLoadingMore).toBe(true);
+    expect(store.getState().setError).not.toHaveBeenCalled();
+
+    secondPage.release(makeBackend(500).page({ offset: 0, limit: MESSAGE_PAGE_SIZE }));
+    await second;
+    expect(store.getState().pagination.isLoadingMore).toBe(false);
+    olderPage.release(
+      makeBackend(500).page({ offset: MESSAGE_PAGE_SIZE, limit: MESSAGE_PAGE_SIZE }),
+    );
+    await older;
+    expect(store.getState().messages).toHaveLength(MESSAGE_PAGE_SIZE);
+  });
+
+  it("distinguishes tail refresh, older-page prepend, and filter replacement", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    const kind = () => store.getState().messageUpdateKind;
+    await store.getState().selectSession(makeSession());
+    expect(kind()).toBe("replace");
+    installBackend(makeBackend(501));
+    await store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    expect(kind()).toBe("tail-refresh");
+    await store.getState().loadMoreMessages();
+    expect(kind()).toBe("prepend");
+    installBackend(makeBackend(502));
+    await store.getState().selectSession(makeSession(), { reloadReason: "filter" });
+    expect(kind()).toBe("replace");
+    // Nothing new to show, but the window is still the refresh's from here on.
+    await store.getState().selectSession(makeSession(), { reloadReason: "refresh" });
+    expect(kind()).toBe("tail-refresh");
+    // A reason never turns opening another session into a tail refresh.
+    await store
+      .getState()
+      .selectSession(makeSession({ session_id: "other", file_path: "/tmp/other.jsonl" }), {
+        reloadReason: "refresh",
+      });
+    expect(kind()).toBe("replace");
+  });
+
+  it("rejects a stale watcher response after a newer filter replacement", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+
+    const stalePage = deferNextPage();
+    const stale = store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    installBackend(makeBackend(501));
+    await store.getState().selectSession(makeSession(), { reloadReason: "filter" });
+    const current = store.getState();
+    expect(current.messageUpdateKind).toBe("replace");
+    expect(current.messages.at(-1)?.uuid).toBe("uuid-501");
+
+    stalePage.release(makeBackend(502).page({ offset: 0, limit: MESSAGE_PAGE_SIZE }));
+    await stale;
+    expect(store.getState().messages).toBe(current.messages);
+    expect(store.getState().pagination).toEqual(current.pagination);
+    expect(store.getState().messageUpdateKind).toBe("replace");
+  });
+
+  it("rejects a stale older-page response after a newer tail refresh", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+
+    const olderPage = deferNextPage();
+    const older = store.getState().loadMoreMessages();
+    await flushQueuedPageRequest();
+    installBackend(makeBackend(501));
+    await store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    const current = store.getState();
+    expect(current.messageUpdateKind).toBe("tail-refresh");
+    expect(current.messages).toHaveLength(MESSAGE_PAGE_SIZE);
+    expect(current.messages.at(-1)?.uuid).toBe("uuid-501");
+
+    olderPage.release(
+      makeBackend(500).page({ offset: MESSAGE_PAGE_SIZE, limit: MESSAGE_PAGE_SIZE }),
+    );
+    await older;
+    expect(store.getState().messages).toBe(current.messages);
+    expect(store.getState().pagination).toEqual(current.pagination);
+    expect(store.getState().messageUpdateKind).toBe("tail-refresh");
   });
 
   it("in-place reload preserves the paged-in window span", async () => {

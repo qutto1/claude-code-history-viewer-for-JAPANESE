@@ -273,7 +273,8 @@ describe("watcherSlice wildcard events", () => {
       path: "opencode://hash",
     });
     expect(store.getState().selectSession).toHaveBeenCalledWith(
-      opencodeSession
+      opencodeSession,
+      { reloadReason: "watcher" }
     );
     expect(Object.keys(store.getState().lastUpdateTime)).toEqual([
       "opencode://hash",

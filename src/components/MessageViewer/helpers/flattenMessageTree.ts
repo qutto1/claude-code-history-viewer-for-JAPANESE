@@ -105,6 +105,25 @@ function mergeCommandOutputMessages(messages: ClaudeMessage[]): ClaudeMessage[] 
     .map(msg => uuidMap.get(msg.uuid) || msg);
 }
 
+// Some providers timestamp the prompt but omit the reply time (Amazon Q, Kiro).
+// Use the preceding time only for stable ordering. Keep the source untouched
+// so that display, export and time gaps never invent a timestamp.
+function chronological(messages: ClaudeMessage[]): ClaudeMessage[] {
+  if (messages.length < 2) return messages;
+  let time = Number.MIN_SAFE_INTEGER;
+  let ordered = true;
+  const keyed = messages.map((message) => {
+    const parsed = Date.parse(message.timestamp);
+    if (Number.isFinite(parsed)) {
+      if (parsed < time) ordered = false;
+      time = parsed;
+    }
+    return { message, time };
+  });
+  if (ordered) return messages;
+  return keyed.sort((a, b) => a.time - b.time).map((row) => row.message);
+}
+
 /**
  * Flatten message tree using DFS traversal while preserving depth.
  * Also attaches group information for agent tasks and progress.
@@ -145,14 +164,8 @@ export function flattenMessageTree({
   });
 
   // Sort children by timestamp for each parent to ensure chronological order
-  const sortByTimestamp = (a: ClaudeMessage, b: ClaudeMessage): number => {
-    const timeA = a.timestamp ? new Date(a.timestamp).getTime() : 0;
-    const timeB = b.timestamp ? new Date(b.timestamp).getTime() : 0;
-    return timeA - timeB;
-  };
-
-  for (const children of childrenMap.values()) {
-    children.sort(sortByTimestamp);
+  for (const [parent, children] of childrenMap) {
+    childrenMap.set(parent, chronological(children));
   }
 
   // Get root messages (no parent) - already sorted by timestamp
@@ -174,7 +187,7 @@ export function flattenMessageTree({
   // on how the caller happened to assemble the array.
   if (rootMessages.length === 0) {
     return flattenWithPlaceholders(
-      [...processedMessages].sort(sortByTimestamp),
+      chronological(processedMessages),
       hiddenSet,
       groups
     );
@@ -184,29 +197,30 @@ export function flattenMessageTree({
   const orderedMessages: ClaudeMessage[] = [];
   const visited = new Set<string>();
 
-  function traverse(message: ClaudeMessage, skipDueToHiddenParent = false): void {
-    if (visited.has(message.uuid)) {
-      if (import.meta.env.DEV) {
-        console.warn(`Circular reference detected for message: ${message.uuid}`);
+  function traverse(root: ClaudeMessage): void {
+    // Keep conversation depth off the call stack. Reverse-push sorted siblings
+    // so the LIFO worklist preserves recursive preorder, including timestamp ties.
+    const pending = [{ message: root, isHiddenByParent: false }];
+    while (pending.length > 0) {
+      const { message, isHiddenByParent } = pending.pop()!;
+      if (visited.has(message.uuid)) {
+        if (import.meta.env.DEV) {
+          console.warn(`Circular reference detected for message: ${message.uuid}`);
+        }
+        continue;
       }
-      return;
-    }
 
-    visited.add(message.uuid);
+      visited.add(message.uuid);
+      if (!isHiddenByParent) {
+        orderedMessages.push(message);
+      }
 
-    // Track if this message should be skipped due to hidden parent
-    const isHiddenByParent = skipDueToHiddenParent;
-
-    // Add message to ordered list (we'll filter later)
-    if (!isHiddenByParent) {
-      orderedMessages.push(message);
-    }
-
-    // Traverse children (skip children if this message is hidden)
-    const isHidden = hiddenSet.has(message.uuid) || isHiddenByParent;
-    const children = childrenMap.get(message.uuid) ?? [];
-    for (const child of children) {
-      traverse(child, isHidden);
+      // Hidden descendants still count as visited for partial-window recovery.
+      const isHidden = hiddenSet.has(message.uuid) || isHiddenByParent;
+      const children = childrenMap.get(message.uuid) ?? [];
+      for (let index = children.length - 1; index >= 0; index--) {
+        pending.push({ message: children[index]!, isHiddenByParent: isHidden });
+      }
     }
   }
 
@@ -242,7 +256,7 @@ export function flattenMessageTree({
       );
     }
     return flattenWithPlaceholders(
-      [...processedMessages].sort(sortByTimestamp),
+      chronological(processedMessages),
       hiddenSet,
       groups
     );
