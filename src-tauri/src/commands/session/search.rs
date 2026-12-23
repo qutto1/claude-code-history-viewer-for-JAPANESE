@@ -231,6 +231,43 @@ fn build_matcher(query: &str) -> AhoCorasick {
         .expect("single-pattern AhoCorasick build should never fail")
 }
 
+/// Whether raw-line prefiltering is sound for `query`.
+///
+/// A parsed JSON string is made of bytes copied verbatim from the raw line
+/// plus characters produced by escapes. The two-character escapes only ever
+/// produce `"`, `\`, `/` or control characters, so a query free of those
+/// characters can only match a parsed string if it also matches the raw
+/// bytes — provided no `\uXXXX` escape produces something else (see
+/// [`unicode_escapes_only_produce_controls`]).
+fn raw_prefilter_is_sound(query: &str) -> bool {
+    !query
+        .bytes()
+        .any(|b| b == b'"' || b == b'\\' || b == b'/' || b < 0x20)
+}
+
+/// True when every `\u` in the raw line is followed by `00[01]X`, i.e. every
+/// `\uXXXX` escape decodes to a control character (`< U+0020`), which a
+/// prefilter-eligible query never contains. Searching for the byte pair `\u`
+/// over-approximates the real escapes (`\\u...` is a literal backslash), which
+/// only makes the check more conservative. Common case: ANSI colour codes in
+/// command output, stored as `\u001b`.
+fn unicode_escapes_only_produce_controls(raw: &[u8]) -> bool {
+    memchr::memmem::find_iter(raw, b"\\u").all(|pos| {
+        matches!(
+            raw.get(pos + 2..pos + 6),
+            Some([b'0', b'0', b'0' | b'1', last]) if last.is_ascii_hexdigit()
+        )
+    })
+}
+
+/// Cheap pre-parse check: `false` only when the line provably cannot match.
+/// False positives (a key name, an unsearched field) fall through to the
+/// exact check after parsing.
+#[inline]
+fn raw_line_may_match(raw: &[u8], matcher: &AhoCorasick) -> bool {
+    matcher.is_match(raw) || !unicode_escapes_only_produce_controls(raw)
+}
+
 /// The project a session file belongs to: the directory directly under
 /// `projects_root` (`~/.claude/projects`) that holds it, however deep.
 /// That folder name is what a project filter sends.
@@ -277,6 +314,9 @@ fn project_name_from_parent(file_path: &Path) -> Option<String> {
 /// mtime, can never disagree with the date filter about it; only a file whose
 /// mtime could not be read falls back to "now".
 ///
+/// With `prefilter_raw_lines` (only pass `raw_prefilter_is_sound(query)`),
+/// lines that provably cannot match are skipped before the costly parse.
+///
 /// Returns `None` when `cancel` turns stale mid-file: a partly read file must
 /// never be taken for a complete one.
 #[allow(unsafe_code)] // Required for mmap performance optimization
@@ -284,6 +324,7 @@ fn search_in_file(
     projects_root: &Path,
     file_path: &PathBuf,
     matcher: &AhoCorasick,
+    prefilter_raw_lines: bool,
     fallback_timestamp: Option<SystemTime>,
     cancel: Option<&SearchCancelToken>,
 ) -> Option<Vec<ClaudeMessage>> {
@@ -321,9 +362,16 @@ fn search_in_file(
             }
         }
 
+        let raw_line = &mmap[*start..*end];
+        if prefilter_raw_lines && !raw_line_may_match(raw_line, matcher) {
+            continue;
+        }
+
+        #[cfg(test)]
+        note_parse(file_path);
         // Reuse buffer instead of allocating new Vec each iteration
         parse_buffer.clear();
-        parse_buffer.extend_from_slice(&mmap[*start..*end]);
+        parse_buffer.extend_from_slice(raw_line);
 
         let log_entry: RawLogEntry = match simd_json::serde::from_slice(&mut parse_buffer) {
             Ok(entry) => entry,
@@ -369,9 +417,9 @@ fn search_in_file(
         }
 
         let claude_message = ClaudeMessage {
-            uuid: log_entry.uuid.unwrap_or_else(|| {
-                super::load::derived_message_id(file_path, *start, &mmap[*start..*end])
-            }),
+            uuid: log_entry
+                .uuid
+                .unwrap_or_else(|| super::load::derived_message_id(file_path, *start, raw_line)),
             parent_uuid: log_entry.parent_uuid,
             session_id: log_entry
                 .session_id
@@ -834,6 +882,7 @@ fn search_messages_blocking(
     );
 
     let matcher = build_matcher(&query);
+    let prefilter_raw_lines = raw_prefilter_is_sound(&query);
 
     // `None` from any file means the search went stale: the whole scan
     // short-circuits and nothing below (in particular the cache) is reached.
@@ -852,6 +901,7 @@ fn search_messages_blocking(
                 &projects_path,
                 &file_paths[idx],
                 &matcher,
+                prefilter_raw_lines,
                 fallback_timestamp,
                 cancel,
             )
@@ -977,6 +1027,29 @@ fn scan_counts() -> &'static Mutex<std::collections::HashMap<PathBuf, u64>> {
     static SCAN_COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, u64>>> =
         std::sync::OnceLock::new();
     SCAN_COUNTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Number of lines of `path` handed to the JSON parser (test-only).
+#[cfg(test)]
+fn note_parse(path: &Path) {
+    if let Ok(mut counts) = parse_counts().lock() {
+        *counts.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
+}
+
+#[cfg(test)]
+fn test_parse_count(path: &Path) -> u64 {
+    parse_counts()
+        .lock()
+        .map(|counts| counts.get(path).copied().unwrap_or(0))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn parse_counts() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static PARSE_COUNTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, u64>>> =
+        std::sync::OnceLock::new();
+    PARSE_COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Drop every cached entry so the next search is a cold scan (test-only).
@@ -2475,6 +2548,244 @@ mod tests {
         assert_eq!(*checks.lock().unwrap(), [0, CANCEL_CHECK_INTERVAL]);
         assert!(files.iter().all(|file| test_scan_count(file) == 0));
         assert!(!cached_entry_exists(&temp_dir, "sigProbe11"));
+    }
+
+    // ---- Raw-line pre-check ----
+
+    #[tokio::test]
+    async fn test_search_parses_only_lines_that_may_match() {
+        let temp_dir = TempDir::new().unwrap();
+        let file = write_session(
+            &temp_dir.path().join("projects").join("p"),
+            "s.jsonl",
+            &[
+                create_sample_user_message("hit", "s", "has RAWPROBE1 inside"),
+                create_sample_user_message("miss", "s", "nothing here"),
+                create_sample_user_message("ansi", "s", r"[31mred[0m"),
+                create_sample_user_message("escaped", "s", r"rawprobe1"),
+            ],
+        );
+
+        let found = search_with(&temp_dir, "rawprobe1", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        let mut found = uuids(&found);
+        found.sort_unstable();
+        assert_eq!(found, ["escaped", "hit"]);
+        assert_eq!(
+            test_parse_count(&file),
+            2,
+            "lines without the query are skipped before the JSON parse"
+        );
+
+        // A query JSON may store escaped cannot be judged on the raw line.
+        let quoted = search_with(&temp_dir, r#"say "rawprobe1""#, serde_json::json!({}), None)
+            .await
+            .unwrap();
+        assert!(quoted.is_empty());
+        assert_eq!(test_parse_count(&file), 2 + 4);
+    }
+
+    /// Scan `lines` (one JSONL file) with and without the raw-line
+    /// prefilter; the prefilter is only enabled when sound for `query`,
+    /// exactly as `search_messages_blocking` does.
+    fn scan_with_and_without_prefilter(
+        lines: &[String],
+        query: &str,
+    ) -> (Vec<ClaudeMessage>, Vec<ClaudeMessage>) {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("session.jsonl");
+        std::fs::write(&file_path, lines.join("\n")).unwrap();
+        let matcher = build_matcher(query);
+        let scan = |prefilter_raw_lines: bool| {
+            search_in_file(
+                temp_dir.path(),
+                &file_path,
+                &matcher,
+                prefilter_raw_lines,
+                // Fixed, so rows without a timestamp compare equal.
+                Some(SystemTime::UNIX_EPOCH),
+                None,
+            )
+            .expect("not cancelled")
+        };
+        let prefiltered = scan(raw_prefilter_is_sound(query));
+        let unfiltered = scan(false);
+        (prefiltered, unfiltered)
+    }
+
+    /// A user line whose `message.content` is the already-JSON-encoded
+    /// string body `encoded` (written verbatim between the quotes).
+    fn raw_user_line(uuid: &str, encoded: &str) -> String {
+        format!(
+            r#"{{"uuid":"{uuid}","sessionId":"s","timestamp":"2025-06-26T10:00:00Z","type":"user","message":{{"role":"user","content":"{encoded}"}}}}"#
+        )
+    }
+
+    fn assert_prefilter_equivalent(lines: &[String], query: &str, expected_uuids: &[&str]) {
+        let (prefiltered, unfiltered) = scan_with_and_without_prefilter(lines, query);
+        assert_eq!(
+            serde_json::to_value(&prefiltered).unwrap(),
+            serde_json::to_value(&unfiltered).unwrap(),
+            "prefiltered scan must equal the unfiltered scan for {query:?}"
+        );
+        assert_eq!(uuids(&prefiltered), expected_uuids, "query {query:?}");
+    }
+
+    #[test]
+    fn test_raw_prefilter_disabled_for_characters_json_may_escape() {
+        assert!(raw_prefilter_is_sound("plain text 테스트 🦀"));
+        for query in [
+            "say \"hi\"",
+            r"C:\Users",
+            "a/b",
+            "line1\nline2",
+            "tab\there",
+        ] {
+            assert!(!raw_prefilter_is_sound(query), "{query:?}");
+        }
+    }
+
+    #[test]
+    fn test_raw_prefilter_matches_escaped_quotes_backslashes_slashes_and_newlines() {
+        let lines = vec![
+            raw_user_line("quote", r#"she said \"hi\" twice"#),
+            raw_user_line("backslash", r"path C:\\Users\\dev"),
+            raw_user_line("slash-escaped", r"open a\/b now"),
+            raw_user_line("slash-literal", "open a/b now"),
+            raw_user_line("newline", r"line1\nline2"),
+            raw_user_line("unrelated", "nothing here"),
+        ];
+        assert_prefilter_equivalent(&lines, "said \"hi\"", &["quote"]);
+        assert_prefilter_equivalent(&lines, r"C:\Users", &["backslash"]);
+        assert_prefilter_equivalent(&lines, "a/b", &["slash-escaped", "slash-literal"]);
+        assert_prefilter_equivalent(&lines, "line1\nline2", &["newline"]);
+    }
+
+    #[test]
+    fn test_raw_prefilter_matches_non_ascii_stored_literally_and_escaped() {
+        let lines = vec![
+            raw_user_line("korean-literal", "테스트 통과"),
+            raw_user_line("korean-escaped", r"\uD14C\uC2A4\uD2B8 \uD1B5\uACFC"),
+            raw_user_line("emoji-literal", "rust 🦀 crab"),
+            raw_user_line("emoji-escaped", r"rust \ud83e\udd80 crab"),
+            raw_user_line("ascii-escaped", r"\u0041BC def"),
+            raw_user_line("unrelated", "nothing here"),
+        ];
+        assert_prefilter_equivalent(&lines, "테스트", &["korean-escaped", "korean-literal"]);
+        assert_prefilter_equivalent(&lines, "🦀", &["emoji-escaped", "emoji-literal"]);
+        assert_prefilter_equivalent(&lines, "abc", &["ascii-escaped"]);
+    }
+
+    #[test]
+    fn test_raw_prefilter_is_case_insensitive_and_skips_control_escapes() {
+        let lines = vec![
+            raw_user_line("upper", "HELLO World"),
+            raw_user_line("ansi", r"\u001b[32mok\u001B[0m 128 tests passed"),
+            raw_user_line("ansi-other", r"\u001b[33mwarning\u001b[0m"),
+        ];
+        assert_prefilter_equivalent(&lines, "hello world", &["upper"]);
+        assert_prefilter_equivalent(&lines, "Tests Passed", &["ansi"]);
+
+        // Control-only `\u` escapes cannot form a prefilter-eligible query,
+        // so such lines are still skipped without parsing.
+        assert!(unicode_escapes_only_produce_controls(
+            br"a \u001b[0m \u001F b"
+        ));
+        assert!(!unicode_escapes_only_produce_controls(br"\u0041"));
+        assert!(!unicode_escapes_only_produce_controls(br"\ud83e\udd80"));
+        assert!(!unicode_escapes_only_produce_controls(br"truncated \u00"));
+    }
+
+    #[test]
+    fn test_raw_prefilter_searches_tool_payloads_like_unfiltered_scan() {
+        let lines = vec![
+            create_tool_result_message("tool", "s", "visible", r"Zmarker\u0031 out"),
+            create_sample_assistant_message("assistant", "s", "has zmarker1 too"),
+            r#"{"uuid":"summary","type":"summary","summary":"zmarker1 in summary"}"#.to_string(),
+            r#"{"uuid":"key-only","type":"user","message":{"role":"user","content":"x"},"toolUse":{"zmarker1":1}}"#.to_string(),
+        ];
+        assert_prefilter_equivalent(&lines, "zmarker1", &["assistant", "tool"]);
+    }
+
+    /// Characters chosen to exercise every escape class: plain ASCII (both
+    /// cases), escapable punctuation, control characters, multi-byte BMP
+    /// and astral (surrogate pair) characters.
+    const PROP_ALPHABET: &[char] = &[
+        'a', 'b', 'A', 'B', ' ', '"', '\\', '/', '\n', '\t', '\u{1b}', '가', 'é', '🦀',
+    ];
+
+    /// JSON-encode `chars` choosing, per character, between a literal byte
+    /// sequence (when legal), a short escape and a `\uXXXX` escape.
+    fn encode_json_string(chars: &[(usize, u8)]) -> String {
+        let mut out = String::new();
+        for &(index, style) in chars {
+            let c = PROP_ALPHABET[index % PROP_ALPHABET.len()];
+            let short = match c {
+                '"' => Some("\\\""),
+                '\\' => Some("\\\\"),
+                '/' => Some("\\/"),
+                '\n' => Some("\\n"),
+                '\t' => Some("\\t"),
+                _ => None,
+            };
+            let literal_ok = c != '"' && c != '\\' && c >= ' ';
+            match (style % 3, short) {
+                (0, _) if literal_ok => out.push(c),
+                (0 | 1, Some(short)) => out.push_str(short),
+                _ => {
+                    let mut units = [0u16; 2];
+                    for unit in c.encode_utf16(&mut units) {
+                        if style % 2 == 0 {
+                            out.push_str(&format!("\\u{unit:04x}"));
+                        } else {
+                            out.push_str(&format!("\\u{unit:04X}"));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn prop_raw_prefilter_never_changes_scan_results(
+            entries in proptest::collection::vec(
+                (
+                    0usize..3,
+                    proptest::collection::vec((0usize..64, 0u8..6), 0..12),
+                    proptest::collection::vec((0usize..64, 0u8..6), 0..12),
+                ),
+                1..8,
+            ),
+            query in proptest::collection::vec(0usize..64, 1..4),
+        ) {
+            let lines: Vec<String> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, (kind, content, stdout))| {
+                    let message_type = ["user", "assistant", "summary"][*kind];
+                    format!(
+                        r#"{{"uuid":"u{i}","sessionId":"s","timestamp":"2025-06-26T10:00:00Z","type":"{message_type}","message":{{"role":"{message_type}","content":[{{"type":"text","text":"{}"}}]}},"toolUseResult":{{"stdout":"{}"}}}}"#,
+                        encode_json_string(content),
+                        encode_json_string(stdout),
+                    )
+                })
+                .collect();
+            let query: String = query
+                .iter()
+                .map(|index| PROP_ALPHABET[index % PROP_ALPHABET.len()])
+                .collect();
+
+            let (prefiltered, unfiltered) = scan_with_and_without_prefilter(&lines, &query);
+            proptest::prop_assert_eq!(
+                serde_json::to_value(&prefiltered).unwrap(),
+                serde_json::to_value(&unfiltered).unwrap()
+            );
+        }
     }
 
     /// A narrowed search that finishes after a full one of the same query
