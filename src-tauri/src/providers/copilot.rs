@@ -300,7 +300,7 @@ fn load_sessions_fallback(project_path: &str, exclude: bool) -> Vec<ClaudeSessio
 }
 
 /// Heuristic: does this look like a VS Code chat session file path?
-fn is_vscode_session_path(session_path: &str) -> bool {
+pub(crate) fn is_vscode_session_path(session_path: &str) -> bool {
     (session_path.contains("/workspaceStorage/") || session_path.contains("\\workspaceStorage\\"))
         && (session_path.contains("/chatSessions/") || session_path.contains("\\chatSessions\\"))
 }

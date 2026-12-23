@@ -3,13 +3,14 @@
 //! VS Code stores Copilot Chat conversations per workspace, under
 //! `<UserData>/workspaceStorage/<hash>/chatSessions/<sessionUuid>.jsonl`.
 //! Each `.jsonl` file is *not* a stream of messages — it's an append-only
-//! patch log on top of an initial snapshot:
+//! patch log on top of an initial snapshot (`objectMutationLog.ts`):
 //!
 //! * line 1, `kind: 0`: full session snapshot
 //!   (`requests[]`, `sessionId`, `creationDate`, `inputState`, …)
-//! * subsequent `kind: 1`: set value at `k: ["a", "b", 2, …]` to `v`
-//! * subsequent `kind: 2`: append every item of `v` (an array) to the
-//!   array at path `k`
+//! * `kind: 1`: set value at `k: ["a", "b", 2, …]` to `v`
+//! * `kind: 2`: truncate the array at `k` to `i` when given, then append
+//!   every item of `v` when given
+//! * `kind: 3`: unset the value at `k` (an array keeps the slot)
 //!
 //! We replay the log into an in-memory `serde_json::Value` to recover the
 //! final session state, then iterate `requests[]` to emit user/assistant
@@ -481,7 +482,7 @@ fn load_sessions_in(
             has_tool_use: info.has_tool_use,
             has_errors: false,
             summary: info.summary,
-            is_renamed: false,
+            is_renamed: info.is_renamed,
             provider: Some(PROVIDER_ID.to_string()),
             storage_type: None,
             entrypoint: Some(ENTRYPOINT.to_string()),
@@ -621,12 +622,20 @@ fn replay_session(raw: &str) -> Result<Value, String> {
                     let _ = set_at_path(&mut state, &path, value);
                 }
             }
+            // kind 2 Push: `i` truncates the array to that length first
+            // (the writer shortened it, e.g. a retried response); `v`, when
+            // present, is appended after.
             2 => {
-                if let Some(items) = entry.get("v").and_then(Value::as_array) {
-                    let _ = append_at_path(&mut state, &path, items);
-                }
+                let start = entry.get("i").and_then(Value::as_u64);
+                let items = entry
+                    .get("v")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let _ = push_at_path(&mut state, &path, start, items);
             }
-            // kind 3: delete the value at `k` (carries no `v`).
+            // kind 3 Delete: the writer sets the value to `undefined`, which
+            // keeps an array slot (so later indices do not shift).
             3 => {
                 let _ = delete_at_path(&mut state, &path);
             }
@@ -670,7 +679,8 @@ fn set_at_path(state: &mut Value, path: &[Value], value: Value) -> Result<(), ()
     }
 }
 
-/// Remove the value at `path` (object key removal / array element removal).
+/// Unset the value at `path`: an object key goes away (`undefined` is not
+/// serialized); an array element becomes `null`, keeping its slot.
 fn delete_at_path(state: &mut Value, path: &[Value]) -> Result<(), ()> {
     let (last, parents) = path.split_last().ok_or(())?;
     let parent = traverse_mut(state, parents)?;
@@ -681,8 +691,8 @@ fn delete_at_path(state: &mut Value, path: &[Value]) -> Result<(), ()> {
         }
         (Value::Array(arr), Value::Number(n)) => {
             let idx = n.as_u64().ok_or(())? as usize;
-            if idx < arr.len() {
-                arr.remove(idx);
+            if let Some(slot) = arr.get_mut(idx) {
+                *slot = Value::Null;
             }
             Ok(())
         }
@@ -690,13 +700,27 @@ fn delete_at_path(state: &mut Value, path: &[Value]) -> Result<(), ()> {
     }
 }
 
-/// Append every item to the array at `path` (creating arrays/maps as needed).
-fn append_at_path(state: &mut Value, path: &[Value], items: &[Value]) -> Result<(), ()> {
+/// Truncate the array at `path` to `start` (when given), then append every
+/// item (creating arrays/maps as needed).
+fn push_at_path(
+    state: &mut Value,
+    path: &[Value],
+    start: Option<u64>,
+    items: &[Value],
+) -> Result<(), ()> {
     let target = traverse_mut(state, path)?;
-    if let Value::Null = target {
+    if !target.is_array() {
         *target = Value::Array(Vec::new());
     }
     let arr = target.as_array_mut().ok_or(())?;
+    if let Some(start) = start {
+        let start = usize::try_from(start).map_err(|_| ())?;
+        if start > MAX_REPLAY_ARRAY_INDEX {
+            return Err(());
+        }
+        // `arr.length = i` also grows the array with holes.
+        arr.resize(start, Value::Null);
+    }
     arr.extend(items.iter().cloned());
     Ok(())
 }
@@ -835,7 +859,7 @@ fn build_assistant_message(
                 }
             }
             Some("thinking") => {
-                let text = part.get("value").and_then(Value::as_str).unwrap_or("");
+                let text = thinking_text(part);
                 // Skip empty/encrypted-only thinking blobs; render visible text only.
                 if !text.is_empty() {
                     blocks.push(serde_json::json!({
@@ -859,45 +883,32 @@ fn build_assistant_message(
                         *counter += 1;
                         format!("vscode-tool-{idx}-{counter}")
                     });
-                let invocation_text = part
-                    .get("invocationMessage")
-                    .and_then(|m| m.get("value"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let past_text = part
-                    .get("pastTenseMessage")
-                    .and_then(|m| m.get("value"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
                 let is_complete = part
                     .get("isComplete")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
-                let mut input = serde_json::Map::new();
-                if !invocation_text.is_empty() {
-                    input.insert(
-                        "message".to_string(),
-                        Value::String(invocation_text.to_string()),
-                    );
-                }
                 let tool_use = serde_json::json!({
                     "type": "tool_use",
                     "id": call_id,
                     "name": tool_id,
-                    "input": Value::Object(input),
+                    "input": tool_input(part),
                 });
                 if tool_use_block.is_none() {
                     tool_use_block = Some(tool_use.clone());
                 }
                 blocks.push(tool_use);
 
-                if is_complete && !past_text.is_empty() {
-                    blocks.push(serde_json::json!({
+                if let Some(result) = is_complete.then(|| tool_result(part)).flatten() {
+                    let mut block = serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": call_id,
-                        "content": past_text,
-                    }));
+                        "content": result.text,
+                    });
+                    if result.is_error {
+                        block["is_error"] = Value::Bool(true);
+                    }
+                    blocks.push(block);
                 }
             }
             Some("progressTaskSerialized") => {
@@ -946,6 +957,192 @@ fn build_assistant_message(
     msg.usage = usage;
     msg.duration_ms = duration_ms;
     Some(msg)
+}
+
+/// Text of a `string | IMarkdownString` field, when not empty.
+fn markdown_text(value: Option<&Value>) -> Option<&str> {
+    let value = value?;
+    value
+        .as_str()
+        .or_else(|| value.get("value").and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+}
+
+/// `IChatThinkingPart.value`: a string, or chunks VS Code joins with `''`.
+fn thinking_text(part: &Value) -> String {
+    match part.get("value") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(chunks)) => chunks.iter().filter_map(Value::as_str).collect(),
+        _ => String::new(),
+    }
+}
+
+/// Arguments of a serialized tool call. The `invocationMessage` sentence
+/// ("Running `ls`") is only a fallback: the command a terminal call ran is
+/// in `toolSpecificData.commandLine`, other tools keep `rawInput`, and an
+/// MCP call's input is in `resultDetails.input`.
+fn tool_input(part: &Value) -> Value {
+    let data = part.get("toolSpecificData");
+    let kind = data.and_then(|d| d.get("kind")).and_then(Value::as_str);
+    let mut input = serde_json::Map::new();
+    match (kind, data) {
+        (Some("terminal"), Some(data)) => {
+            // The order VS Code shows the command in (runInTerminalTool.ts).
+            let line = data.get("commandLine");
+            if let Some(command) = ["forDisplay", "userEdited", "toolEdited", "original"]
+                .iter()
+                .find_map(|key| line.and_then(|l| l.get(*key)).and_then(Value::as_str))
+            {
+                input.insert("command".into(), Value::String(command.to_string()));
+            }
+        }
+        (Some("input"), Some(data)) => match data.get("rawInput") {
+            Some(Value::Object(raw)) => return Value::Object(raw.clone()),
+            Some(Value::Null) | None => {}
+            Some(raw) => {
+                input.insert("input".into(), raw.clone());
+            }
+        },
+        (Some("simpleToolInvocation"), Some(data)) => {
+            if let Some(text) = data.get("input").and_then(Value::as_str) {
+                input.insert("input".into(), Value::String(text.to_string()));
+            }
+        }
+        (Some("subagent"), Some(data)) => {
+            for key in ["agentName", "description", "prompt"] {
+                if let Some(text) = data.get(key).and_then(Value::as_str) {
+                    input.insert(key.into(), Value::String(text.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    if input.is_empty() {
+        // JSON for most tools; `inputLanguage` may name another language
+        // (a shell command), kept as text.
+        if let Some(text) = part
+            .get("resultDetails")
+            .and_then(|d| d.get("input"))
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return match serde_json::from_str(text) {
+                Ok(Value::Object(raw)) => Value::Object(raw),
+                _ => serde_json::json!({ "input": text }),
+            };
+        }
+    }
+    if input.is_empty() {
+        if let Some(text) = markdown_text(part.get("invocationMessage")) {
+            input.insert("message".into(), Value::String(text.to_string()));
+        }
+    }
+    Value::Object(input)
+}
+
+struct ToolResult {
+    text: String,
+    is_error: bool,
+}
+
+/// Output of a serialized tool call: the terminal output, the tool's own
+/// output or result details, else the `pastTenseMessage` sentence. A
+/// `resultError`, a failed MCP call or a non-zero exit code marks it failed.
+fn tool_result(part: &Value) -> Option<ToolResult> {
+    let data = part.get("toolSpecificData");
+    let kind = data.and_then(|d| d.get("kind")).and_then(Value::as_str);
+    let details = part.get("resultDetails");
+    let error = part.get("resultError");
+    let error_text = error.and_then(Value::as_str).filter(|e| !e.is_empty());
+    let mut is_error = error_text.is_some()
+        || error.and_then(Value::as_bool) == Some(true)
+        || details
+            .and_then(|d| d.get("isError"))
+            .and_then(Value::as_bool)
+            == Some(true);
+
+    let mut text = match (kind, data) {
+        (Some("terminal"), Some(data)) => {
+            let exit_code = data
+                .get("terminalCommandState")
+                .and_then(|s| s.get("exitCode"))
+                .and_then(Value::as_i64);
+            is_error |= exit_code.is_some_and(|code| code != 0);
+            data.get("terminalCommandOutput")
+                .and_then(|o| o.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }
+        (Some("simpleToolInvocation"), Some(data)) => {
+            data.get("output").and_then(Value::as_str).map(String::from)
+        }
+        (Some("subagent"), Some(data)) => {
+            is_error |= data.get("isError").and_then(Value::as_bool) == Some(true);
+            data.get("result").and_then(Value::as_str).map(String::from)
+        }
+        _ => None,
+    }
+    .filter(|text| !text.is_empty());
+
+    if text.is_none() {
+        text = match details {
+            // IToolResultInputOutputDetails (MCP and extension tools).
+            Some(Value::Object(d)) if d.get("output").is_some_and(Value::is_array) => {
+                let parts: Vec<String> = d["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(input_output_text)
+                    .collect();
+                Some(parts.join("\n"))
+            }
+            // The files and locations a tool read or found.
+            Some(Value::Array(items)) => {
+                let paths: Vec<&str> = items.iter().filter_map(resource_path).collect();
+                let mut lines: Vec<&str> = markdown_text(part.get("pastTenseMessage"))
+                    .into_iter()
+                    .collect();
+                lines.extend(paths);
+                Some(lines.join("\n"))
+            }
+            _ => None,
+        }
+        .filter(|text| !text.is_empty());
+    }
+
+    // A failure with nothing to show still reports that it failed.
+    let text = text
+        .or_else(|| error_text.map(String::from))
+        .or_else(|| markdown_text(part.get("pastTenseMessage")).map(String::from))
+        .or_else(|| is_error.then(|| "The tool call failed.".to_string()))?;
+    Some(ToolResult { text, is_error })
+}
+
+/// One `ToolInputOutputEmbedded` / `ToolInputOutputReference` as text.
+fn input_output_text(item: &Value) -> Option<String> {
+    match item.get("type").and_then(Value::as_str)? {
+        "embed" if item.get("isText").and_then(Value::as_bool) == Some(true) => {
+            item.get("value").and_then(Value::as_str).map(String::from)
+        }
+        // Base64 data (an image, a binary file) is not text to show.
+        "embed" => Some(format!(
+            "[{} data]",
+            item.get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("binary")
+        )),
+        "ref" => item.get("uri").and_then(resource_path).map(String::from),
+        _ => None,
+    }
+}
+
+/// Path of a serialized `URI` or `Location` (`{ uri, range }`).
+fn resource_path(value: &Value) -> Option<&str> {
+    let uri = value.get("uri").unwrap_or(value);
+    uri.get("fsPath")
+        .or_else(|| uri.get("path"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
 }
 
 /// Read a token count as `u32`. Negative, fractional, and non-numeric values
@@ -1106,6 +1303,8 @@ struct SessionMetadata {
     last_modified_ms: u64,
     has_tool_use: bool,
     summary: Option<String>,
+    /// The chat has a title of its own (`customTitle`); `summary` is it.
+    is_renamed: bool,
 }
 
 /// Cheap metadata probe — replays the patch log and walks the final state once.
@@ -1128,7 +1327,13 @@ fn probe_session_metadata(session_path: &Path) -> Option<SessionMetadata> {
 
     let mut message_count = 0usize;
     let mut has_tool_use = false;
-    let mut summary: Option<String> = None;
+    // The chat's own title (`hasCustomTitle`), set by a rename or by VS Code.
+    let custom_title = state
+        .get("customTitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    let mut summary: Option<String> = custom_title.map(String::from);
 
     if let Some(requests) = state.get("requests").and_then(Value::as_array) {
         for req in requests {
@@ -1139,6 +1344,10 @@ fn probe_session_metadata(session_path: &Path) -> Option<SessionMetadata> {
                 }
             }
             if let Some(response) = req.get("response").and_then(Value::as_array) {
+                let is_tool = |part: &Value| {
+                    part.get("kind").and_then(Value::as_str) == Some("toolInvocationSerialized")
+                };
+                has_tool_use |= response.iter().any(is_tool);
                 let any_visible = response.iter().any(|part| {
                     let kind = part.get("kind").and_then(Value::as_str);
                     match kind {
@@ -1147,15 +1356,8 @@ fn probe_session_metadata(session_path: &Path) -> Option<SessionMetadata> {
                             .and_then(Value::as_str)
                             .map(|s| !s.is_empty())
                             .unwrap_or(false),
-                        Some("thinking") => part
-                            .get("value")
-                            .and_then(Value::as_str)
-                            .map(|s| !s.is_empty())
-                            .unwrap_or(false),
-                        Some("toolInvocationSerialized") => {
-                            has_tool_use = true;
-                            true
-                        }
+                        Some("thinking") => !thinking_text(part).is_empty(),
+                        Some("toolInvocationSerialized") => true,
                         Some("progressTaskSerialized") => part
                             .get("content")
                             .and_then(|c| c.get("value"))
@@ -1179,6 +1381,7 @@ fn probe_session_metadata(session_path: &Path) -> Option<SessionMetadata> {
         last_modified_ms: last_message_ms.max(creation_ms),
         has_tool_use,
         summary,
+        is_renamed: custom_title.is_some(),
     })
 }
 
@@ -1744,7 +1947,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_applies_delete_patches() {
+    fn replay_delete_keeps_array_slots_so_later_indices_hold() {
         let log = build_log(
             json!({"sessionId": "abc", "customTitle": "temp", "requests": [
                 {"message": {"text": "a"}, "response": []},
@@ -1753,13 +1956,260 @@ mod tests {
             &[
                 json!({"kind": 3, "k": ["customTitle"]}),
                 json!({"kind": 3, "k": ["requests", 0]}),
+                // Written against the writer's state, where "b" is still 1.
+                json!({"kind": 1, "k": ["requests", 1, "message", "text"], "v": "b2"}),
             ],
         );
         let state = replay_session(&log).unwrap();
         assert!(state.get("customTitle").is_none());
         let requests = state["requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0]["message"]["text"], "b");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].is_null());
+        assert_eq!(requests[1]["message"]["text"], "b2");
+
+        let msgs = messages_from_state(&state);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content.as_ref().unwrap()[0]["text"], "b2");
+    }
+
+    #[test]
+    fn replay_push_with_index_drops_the_replaced_tail() {
+        let log = build_log(
+            json!({"sessionId": "abc", "requests": [{
+                "message": {"text": "q"},
+                "response": [{"value": "first try"}, {"value": "stale"}]
+            }]}),
+            // The response was redone from part 0.
+            &[json!({"kind": 2, "k": ["requests", 0, "response"], "i": 0,
+                "v": [{"value": "second try"}]})],
+        );
+        let state = replay_session(&log).unwrap();
+        assert_eq!(
+            state["requests"][0]["response"],
+            json!([{"value": "second try"}])
+        );
+
+        // A truncation alone carries no `v`.
+        let log = build_log(
+            json!({"sessionId": "abc", "requests": [
+                {"message": {"text": "kept"}, "response": []},
+                {"message": {"text": "removed"}, "response": []}
+            ]}),
+            &[json!({"kind": 2, "k": ["requests"], "i": 1})],
+        );
+        let state = replay_session(&log).unwrap();
+        assert_eq!(state["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(state["requests"][0]["message"]["text"], "kept");
+    }
+
+    /// Tool parts as `ChatToolInvocation.toJSON()` writes them.
+    fn tool_session() -> Value {
+        json!({
+            "sessionId": "sess-tools",
+            "creationDate": 1700000000000u64,
+            "requests": [{
+                "requestId": "req-1",
+                "message": {"text": "run things"},
+                "response": [
+                    {"kind": "thinking", "value": ["Plan: ", "count, then fail."]},
+                    {"kind": "toolInvocationSerialized", "toolId": "run_in_terminal",
+                        "toolCallId": "t-seq", "isComplete": true,
+                        "invocationMessage": "Running `seq 1 3`",
+                        "pastTenseMessage": "Ran `seq 1 3`",
+                        "toolSpecificData": {"kind": "terminal", "language": "sh",
+                            "commandLine": {"original": "seq 1 3"},
+                            "terminalCommandOutput": {"text": "1\n2\n3", "lineCount": 3},
+                            "terminalCommandState": {"exitCode": 0}}},
+                    {"kind": "toolInvocationSerialized", "toolId": "run_in_terminal",
+                        "toolCallId": "t-fail", "isComplete": true,
+                        "invocationMessage": {"value": "Running `exit 3`"},
+                        "pastTenseMessage": {"value": "Ran `exit 3`"},
+                        "toolSpecificData": {"kind": "terminal", "language": "sh",
+                            "commandLine": {"original": "exit 3", "userEdited": "echo boom; exit 3"},
+                            "terminalCommandOutput": {"text": "boom"},
+                            "terminalCommandState": {"exitCode": 3}}},
+                    {"kind": "toolInvocationSerialized", "toolId": "mcp_cchv_echo",
+                        "toolCallId": "t-mcp", "isComplete": true,
+                        "invocationMessage": {"value": "Running echo"},
+                        "pastTenseMessage": {"value": "Ran echo"},
+                        "resultDetails": {"input": "{\"text\":\"hi\"}", "output": [
+                            {"type": "embed", "isText": true, "value": "echo: hi"},
+                            {"type": "embed", "mimeType": "image/png", "value": "iVBORw0K"}
+                        ]}},
+                    {"kind": "toolInvocationSerialized", "toolId": "mcp_cchv_fail",
+                        "toolCallId": "t-mcp-fail", "isComplete": true,
+                        "invocationMessage": {"value": "Running fail"},
+                        "pastTenseMessage": {"value": "Ran fail"},
+                        "resultDetails": {"input": "{}", "isError": true, "output": [
+                            {"type": "embed", "isText": true, "value": "it broke"}
+                        ]}},
+                    {"kind": "toolInvocationSerialized", "toolId": "copilot_findFiles",
+                        "toolCallId": "t-find", "isComplete": true,
+                        "invocationMessage": {"value": "Searching for `*.rs`"},
+                        "pastTenseMessage": {"value": "Searched for `*.rs`, 2 results"},
+                        "toolSpecificData": {"kind": "input", "rawInput": {"query": "*.rs"}},
+                        "resultDetails": [
+                            {"$mid": 1, "scheme": "file", "path": "/repo/a.rs", "fsPath": "/repo/a.rs"},
+                            {"uri": {"$mid": 1, "scheme": "file", "path": "/repo/b.rs"},
+                                "range": {"startLineNumber": 1}}
+                        ]},
+                    {"kind": "toolInvocationSerialized", "toolId": "copilot_readFile",
+                        "toolCallId": "t-denied", "isComplete": true,
+                        "invocationMessage": {"value": "Reading secret"},
+                        "pastTenseMessage": {"value": "Read secret"},
+                        "resultError": "The user cancelled the tool call."}
+                ]
+            }]
+        })
+    }
+
+    #[test]
+    fn tools_show_their_commands_arguments_and_real_output() {
+        let msgs = messages_from_state(&tool_session());
+        let blocks = msgs[1].content.as_ref().unwrap().as_array().unwrap();
+        let block = |kind: &str, id: &str| {
+            blocks
+                .iter()
+                .find(|b| b["type"] == kind && (b["id"] == id || b["tool_use_id"] == id))
+                .unwrap_or_else(|| panic!("no {kind} for {id}"))
+                .clone()
+        };
+
+        assert_eq!(blocks[0]["thinking"], "Plan: count, then fail.");
+
+        assert_eq!(
+            block("tool_use", "t-seq")["input"],
+            json!({"command": "seq 1 3"})
+        );
+        let seq = block("tool_result", "t-seq");
+        assert_eq!(seq["content"], "1\n2\n3");
+        assert!(seq.get("is_error").is_none());
+
+        // What the user ran after editing the command, and its failure.
+        assert_eq!(
+            block("tool_use", "t-fail")["input"],
+            json!({"command": "echo boom; exit 3"})
+        );
+        let fail = block("tool_result", "t-fail");
+        assert_eq!(fail["content"], "boom");
+        assert_eq!(fail["is_error"], true);
+
+        assert_eq!(block("tool_use", "t-mcp")["input"], json!({"text": "hi"}));
+        assert_eq!(
+            block("tool_result", "t-mcp")["content"],
+            "echo: hi\n[image/png data]"
+        );
+        let mcp_fail = block("tool_result", "t-mcp-fail");
+        assert_eq!(mcp_fail["content"], "it broke");
+        assert_eq!(mcp_fail["is_error"], true);
+
+        assert_eq!(
+            block("tool_use", "t-find")["input"],
+            json!({"query": "*.rs"})
+        );
+        assert_eq!(
+            block("tool_result", "t-find")["content"],
+            "Searched for `*.rs`, 2 results\n/repo/a.rs\n/repo/b.rs"
+        );
+
+        // No arguments recorded: the sentence stays the input.
+        assert_eq!(
+            block("tool_use", "t-denied")["input"],
+            json!({"message": "Reading secret"})
+        );
+        let denied = block("tool_result", "t-denied");
+        assert_eq!(denied["content"], "The user cancelled the tool call.");
+        assert_eq!(denied["is_error"], true);
+    }
+
+    #[test]
+    fn failures_and_text_inputs_survive_every_result_shape() {
+        let part = |extra: Value| {
+            let mut p = json!({"kind": "toolInvocationSerialized", "toolId": "t",
+                "toolCallId": "c", "isComplete": true});
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            p
+        };
+        // A failure with no output, error text or past-tense sentence.
+        let bare = tool_result(&part(json!({"resultError": true}))).unwrap();
+        assert!(bare.is_error);
+        // `isError` is read even when another field supplies the text.
+        let simple = tool_result(&part(json!({
+            "toolSpecificData": {"kind": "simpleToolInvocation", "input": "x", "output": "boom"},
+            "resultDetails": {"input": "x", "output": [], "isError": true}
+        })))
+        .unwrap();
+        assert_eq!(simple.text, "boom");
+        assert!(simple.is_error);
+        // A non-JSON input (`inputLanguage: shellscript`) is kept as text.
+        assert_eq!(
+            tool_input(&part(json!({"resultDetails":
+                {"input": "echo hi", "inputLanguage": "shellscript", "output": []}}))),
+            json!({"input": "echo hi"})
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn renamed_chat_is_titled_by_its_name() {
+        let home = crate::test_utils::SandboxHome::new();
+        let ws_root = native_user_data(home.path()).join("workspaceStorage");
+        write_workspace(&ws_root, "hash-a", "/work/app", "first prompt");
+        let chat = ws_root.join("hash-a").join("chatSessions");
+        let session = fs::read_dir(&chat).unwrap().next().unwrap().unwrap().path();
+        let mut log = fs::read_to_string(&session).unwrap();
+        log.push('\n');
+        log.push_str(&json!({"kind": 1, "k": ["customTitle"], "v": "Release plan"}).to_string());
+        fs::write(&session, log).unwrap();
+
+        let project = scan_projects().unwrap().remove(0);
+        let sessions = load_sessions(&project.path, false).unwrap();
+        assert_eq!(sessions[0].summary.as_deref(), Some("Release plan"));
+        assert!(sessions[0].is_renamed);
+    }
+
+    #[test]
+    fn replay_push_creates_a_missing_array() {
+        let log = build_log(
+            json!({"sessionId": "abc", "requests": [{"message": {"text": "q"}}]}),
+            &[json!({"kind": 2, "k": ["requests", 0, "response"], "v": [{"value": "a"}]})],
+        );
+        let state = replay_session(&log).unwrap();
+        assert_eq!(state["requests"][0]["response"], json!([{"value": "a"}]));
+    }
+
+    #[test]
+    fn replay_push_ignores_an_index_beyond_the_bound() {
+        let log = build_log(
+            json!({"sessionId": "abc", "requests": [{"message": {"text": "q"}, "response": []}]}),
+            &[json!({"kind": 2, "k": ["requests"], "i": 4_000_000_000u64, "v": []})],
+        );
+        let state = replay_session(&log).unwrap();
+        assert_eq!(state["requests"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn probe_finds_a_tool_call_after_visible_text() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let session_path = tmp.path().join("tool-after-text.jsonl");
+        fs::write(
+            &session_path,
+            json!({"kind": 0, "v": {
+                "sessionId": "s",
+                "creationDate": 1779490058917u64,
+                "requests": [{"message": {"text": "q"}, "response": [
+                    {"value": "Let me look."},
+                    {"kind": "toolInvocationSerialized", "toolId": "t", "toolCallId": "c"}
+                ]}]
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let metadata = probe_session_metadata(&session_path).unwrap();
+        assert!(metadata.has_tool_use);
+        assert_eq!(metadata.message_count, 2);
     }
 
     /// One request in the shape current Copilot Chat builds write: the
