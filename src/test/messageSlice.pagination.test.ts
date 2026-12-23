@@ -363,6 +363,76 @@ describe("messageSlice — chat-style pagination", () => {
     expect(store.getState().messages).toHaveLength(MESSAGE_PAGE_SIZE);
   });
 
+  it("distinguishes tail refresh, older-page prepend, and filter replacement", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    const kind = () => store.getState().messageUpdateKind;
+    await store.getState().selectSession(makeSession());
+    expect(kind()).toBe("replace");
+    installBackend(makeBackend(501));
+    await store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    expect(kind()).toBe("tail-refresh");
+    await store.getState().loadMoreMessages();
+    expect(kind()).toBe("prepend");
+    installBackend(makeBackend(502));
+    await store.getState().selectSession(makeSession(), { reloadReason: "filter" });
+    expect(kind()).toBe("replace");
+    // Nothing new to show, but the window is still the refresh's from here on.
+    await store.getState().selectSession(makeSession(), { reloadReason: "refresh" });
+    expect(kind()).toBe("tail-refresh");
+    // A reason never turns opening another session into a tail refresh.
+    await store
+      .getState()
+      .selectSession(makeSession({ session_id: "other", file_path: "/tmp/other.jsonl" }), {
+        reloadReason: "refresh",
+      });
+    expect(kind()).toBe("replace");
+  });
+
+  it("rejects a stale watcher response after a newer filter replacement", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+
+    const stalePage = deferNextPage();
+    const stale = store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    installBackend(makeBackend(501));
+    await store.getState().selectSession(makeSession(), { reloadReason: "filter" });
+    const current = store.getState();
+    expect(current.messageUpdateKind).toBe("replace");
+    expect(current.messages.at(-1)?.uuid).toBe("uuid-501");
+
+    stalePage.release(makeBackend(502).page({ offset: 0, limit: MESSAGE_PAGE_SIZE }));
+    await stale;
+    expect(store.getState().messages).toBe(current.messages);
+    expect(store.getState().pagination).toEqual(current.pagination);
+    expect(store.getState().messageUpdateKind).toBe("replace");
+  });
+
+  it("rejects a stale older-page response after a newer tail refresh", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+
+    const olderPage = deferNextPage();
+    const older = store.getState().loadMoreMessages();
+    await flushQueuedPageRequest();
+    installBackend(makeBackend(501));
+    await store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    const current = store.getState();
+    expect(current.messageUpdateKind).toBe("tail-refresh");
+    expect(current.messages).toHaveLength(MESSAGE_PAGE_SIZE);
+    expect(current.messages.at(-1)?.uuid).toBe("uuid-501");
+
+    olderPage.release(
+      makeBackend(500).page({ offset: MESSAGE_PAGE_SIZE, limit: MESSAGE_PAGE_SIZE }),
+    );
+    await older;
+    expect(store.getState().messages).toBe(current.messages);
+    expect(store.getState().pagination).toEqual(current.pagination);
+    expect(store.getState().messageUpdateKind).toBe("tail-refresh");
+  });
+
   it("in-place reload preserves the paged-in window span", async () => {
     const store = createTestStore();
     const backend = makeBackend(500);
