@@ -5295,6 +5295,7 @@ impl TryFrom<RawLogEntry> for ClaudeMessage {
             message_type: log_entry.message_type.clone(),
             content: log_entry.message.map(|m| m.content).or(log_entry.content),
             project_name: None,
+            project_path: None,
             tool_use: log_entry.tool_use,
             tool_use_result: log_entry.tool_use_result,
             is_sidechain: log_entry.is_sidechain,
@@ -5872,6 +5873,7 @@ mod tests {
             message_type: message_type.to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: Some(false),
@@ -6244,6 +6246,7 @@ mod tests {
             message_type: "assistant".to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,
@@ -6305,6 +6308,7 @@ mod tests {
                 }
             })),
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,
@@ -6351,6 +6355,7 @@ mod tests {
             message_type: "user".to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: Some(json!({
                 "usage": {
@@ -6401,6 +6406,7 @@ mod tests {
             message_type: "assistant".to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: Some(json!({
                 "totalTokens": 500
@@ -6448,6 +6454,7 @@ mod tests {
             message_type: "user".to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,

@@ -28,7 +28,8 @@ import {
 } from "@/utils/providers";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
-import { getPathLeaf, getProjectDisplayName } from "@/utils/pathUtils";
+import { getProjectDisplayName } from "@/utils/pathUtils";
+import { collisionHints, projectForSearchResult, projectIdentityKey } from "@/utils/projectIdentity";
 import { getLocale } from "@/utils/time";
 import {
     buildDateRange,
@@ -41,7 +42,7 @@ import {
     type DateRangeError,
 } from "./dateRangeFilter";
 import { createSearchCancelGroup, isSearchCancelledError, requestSearchCancel } from "./searchCancel";
-import { buildSearchFilters, type MessageTypeFilter } from "./searchFilters";
+import { buildSearchFilters, type MessageTypeFilter, type SelectedSearchProject } from "./searchFilters";
 import {
     buildHighlightRegex,
     buildPreviewFromStrings,
@@ -82,15 +83,20 @@ interface GlobalSearchModalProps {
 const MAX_RESULTS = 250;
 
 // Conversation titles per project, shared across modal opens. Keyed by
-// path + last_modified so a rescan that touched the project refetches.
+// identity + last_modified so a rescan that touched the project refetches.
 const sessionTitleCache = new Map<string, Record<string, string>>();
-const titleCacheKey = (project: ClaudeProject) => `${project.path}@${project.last_modified}`;
+const titleCacheKey = (project: ClaudeProject) =>
+    JSON.stringify([projectIdentityKey(project), project.last_modified]);
+const sessionTitleKey = (project: ClaudeProject, sessionId: string) =>
+    JSON.stringify([projectIdentityKey(project), sessionId]);
 const TITLE_FETCH_CONCURRENCY = 3;
 
 type SearchResultGroup = {
     label: string;
     provider?: string;
     pathUnavailable: boolean;
+    /** Where the project is, shown only when another group has the same label. */
+    hint?: string;
     project?: ClaudeProject;
     items: GlobalSearchResult[];
 };
@@ -107,7 +113,7 @@ export const GlobalSearchModal = ({
     const [lastSearchedQuery, setLastSearchedQuery] = useState("");
     const [isSearching, setIsSearching] = useState(false);
     const [selectedIndex, setSelectedIndex] = useState(0);
-    // sessionId / actual_session_id → summary, filled lazily per project so
+    // project + sessionId / actual_session_id → summary, filled lazily per project so
     // results can show the conversation title instead of an id prefix.
     const [sessionTitles, setSessionTitles] = useState<Record<string, string>>({});
     // Bumped when the modal closes or results change; abandons a title sweep.
@@ -136,11 +142,13 @@ export const GlobalSearchModal = ({
     // session-resolution sweep so it stops issuing project requests.
     const resolveTokenRef = useRef(0);
 
-    const { claudePath, projects, selectProject, selectSession, sessions, getSessionDisplayName, activeProviders, navigateToMessage, clearTargetMessage, setAnalyticsCurrentView, userMetadata } =
+    const { claudePath, projects, selectedProject, selectProject, selectSession, sessions, getSessionDisplayName, activeProviders, navigateToMessage, clearTargetMessage, setAnalyticsCurrentView, userMetadata } =
         useAppStore();
-    const [selectedProjectPath, setSelectedProjectPath] = useState<string>("all");
+    // Provider and path only: a rescan replaces the project objects, and that
+    // alone must not search again.
+    const [projectFilter, setProjectFilter] = useState<SelectedSearchProject | null>(null);
 
-    // Group results by project name
+    // Group results by project identity (by name where a result has no path)
     const groupedResults = useMemo(() => {
         const groups = new Map<string, SearchResultGroup>();
 
@@ -148,18 +156,17 @@ export const GlobalSearchModal = ({
             const projectName =
                 result.projectName || t("globalSearch.unknownProject");
             const resultProvider = result.provider ?? "claude";
-            // The backend labels results with the store directory name; the
-            // project list may carry a decoded display name instead.
-            const matchingProject = projects.find(
-                (project) =>
-                    (project.provider ?? "claude") === resultProvider &&
-                    (project.name === projectName || getPathLeaf(project.path) === projectName)
-            );
+            const matchingProject = projectForSearchResult(result, projects);
+            const projectPath = result.projectPath ?? matchingProject?.path;
             const providerLabel = getProviderLabel(
                 (key, fallback) => t(key, fallback),
                 result.provider,
             );
-            const groupKey = `${resultProvider}::${projectName}`;
+            const groupKey = JSON.stringify([
+                resultProvider,
+                projectPath == null ? "name" : "path",
+                projectPath ?? projectName,
+            ]);
             const displayName = matchingProject ? getProjectDisplayName(matchingProject) : projectName;
             const groupLabel = `${displayName} (${providerLabel})`;
 
@@ -174,6 +181,16 @@ export const GlobalSearchModal = ({
             }
             groups.get(groupKey)!.items.push(result);
         }
+
+        const list = Array.from(groups.values());
+        collisionHints(
+            list.map(({ label, project, items }) => {
+                const path = items[0]?.projectPath ?? project?.path;
+                return { label, hints: [project?.actual_path || path, path] };
+            }),
+        ).forEach((hint, index) => {
+            list[index]!.hint = hint;
+        });
 
         return groups;
     }, [projects, results, t]);
@@ -192,7 +209,7 @@ export const GlobalSearchModal = ({
             if (!project) continue;
             const hit = sessionTitleCache.get(titleCacheKey(project));
             if (hit) Object.assign(cached, hit);
-            else if (!pending.some((p) => p.path === project.path)) pending.push(project);
+            else if (!pending.some((p) => projectIdentityKey(p) === projectIdentityKey(project))) pending.push(project);
         }
         if (Object.keys(cached).length > 0) {
             setSessionTitles((prev) => ({ ...prev, ...cached }));
@@ -211,8 +228,8 @@ export const GlobalSearchModal = ({
             for (const s of projectSessions) {
                 const title = s.summary?.trim();
                 if (!title) continue;
-                titles[s.session_id] = title;
-                if (s.actual_session_id) titles[s.actual_session_id] = title;
+                titles[sessionTitleKey(project, s.session_id)] = title;
+                if (s.actual_session_id) titles[sessionTitleKey(project, s.actual_session_id)] = title;
             }
             sessionTitleCache.set(titleCacheKey(project), titles);
             return titles;
@@ -246,9 +263,11 @@ export const GlobalSearchModal = ({
     }, [groupedResults]);
 
     // Get session display name for a search result
-    const getSessionName = useCallback((result: GlobalSearchResult): string | undefined => {
+    const getSessionName = useCallback((result: GlobalSearchResult, project?: ClaudeProject): string | undefined => {
         if (!result.sessionId || result.sessionId === "unknown-session") return undefined;
-        const name = getSessionDisplayName(result.sessionId) ?? sessionTitles[result.sessionId];
+        const name =
+            getSessionDisplayName(result.sessionId) ??
+            (project ? sessionTitles[sessionTitleKey(project, result.sessionId)] : undefined);
         if (name) return name;
         // No custom/known name: show a short, stable conversation handle so results
         // from different conversations are still distinguishable (#420).
@@ -278,7 +297,7 @@ export const GlobalSearchModal = ({
 
             // Relative date presets are evaluated against the time of this search.
             const { filters, error: filterError } = buildSearchFilters(
-                { selectedProjectPath, messageTypeFilter, dateFilter: searchDateFilter },
+                { selectedProject: projectFilter, messageTypeFilter, dateFilter: searchDateFilter },
                 new Date(),
             );
             if (filterError != null) {
@@ -335,7 +354,7 @@ export const GlobalSearchModal = ({
                 if (requestToken === searchRequestTokenRef.current) setIsSearching(false);
             }
         },
-        [claudePath, activeProviders, selectedProjectPath, messageTypeFilter, searchDateFilter, userMetadata, cancelGroup, t],
+        [claudePath, activeProviders, projectFilter, messageTypeFilter, searchDateFilter, userMetadata, cancelGroup, t],
     );
 
     // Latest performSearch for the debounce timer, so a timer armed before a
@@ -378,11 +397,23 @@ export const GlobalSearchModal = ({
     const handleSelectResult = useCallback(
         async (result: GlobalSearchResult) => {
             try {
-                const targetSession = sessions.find(
-                    (s) =>
-                        s.session_id === result.sessionId ||
-                        s.actual_session_id === result.sessionId,
-                );
+                const resultProvider = result.provider ?? "claude";
+                const resultProject = projectForSearchResult(result, projects);
+                // Session ids repeat across projects, so the loaded sessions
+                // count only when the open project can be the result's own.
+                const openProjectMatches =
+                    selectedProject != null &&
+                    (selectedProject.provider ?? "claude") === resultProvider &&
+                    (result.projectPath != null
+                        ? selectedProject.path === result.projectPath
+                        : resultProject == null || selectedProject.path === resultProject.path);
+                const targetSession = openProjectMatches
+                    ? sessions.find(
+                          (s) =>
+                              s.session_id === result.sessionId ||
+                              s.actual_session_id === result.sessionId,
+                      )
+                    : undefined;
 
                 if (targetSession) {
                     // Ensure the conversation pane is the active view — otherwise
@@ -404,15 +435,14 @@ export const GlobalSearchModal = ({
                 const { excludeSidechain } = useAppStore.getState();
                 const token = ++resolveTokenRef.current;
 
-                // The search result carries the project name and provider —
-                // rank matching projects first so the common case resolves in
-                // ONE request instead of sweeping every project. The rest are
-                // still tried (defensively) but in parallel batches with an
-                // early exit, not one serial await per project.
-                const resultProvider = result.provider ?? "claude";
+                // A result with a path belongs to that project only: a
+                // same-named one must never stand in for it. A result without
+                // one is looked up by session id within its provider, projects
+                // matching its name first so the common case resolves in ONE
+                // request; the rest are still tried (defensively) but in
+                // parallel batches with an early exit, not one serial await
+                // per project.
                 const rank = (project: (typeof projects)[number]): number => {
-                    const projectProvider = project.provider ?? "claude";
-                    if (projectProvider !== resultProvider) return 3;
                     if (result.projectName && project.name === result.projectName) return 0;
                     if (
                         result.projectName &&
@@ -423,7 +453,12 @@ export const GlobalSearchModal = ({
                     }
                     return 2;
                 };
-                const candidates = [...projects].sort((a, b) => rank(a) - rank(b));
+                const candidates =
+                    result.projectPath != null
+                        ? resultProject ? [resultProject] : []
+                        : projects
+                              .filter((project) => (project.provider ?? "claude") === resultProvider)
+                              .sort((a, b) => rank(a) - rank(b));
 
                 const findInProject = async (
                     project: (typeof projects)[number],
@@ -482,7 +517,7 @@ export const GlobalSearchModal = ({
                 onClose();
             }
         },
-        [projects, sessions, selectProject, selectSession, navigateToMessage, clearTargetMessage, setAnalyticsCurrentView, onClose, t],
+        [projects, selectedProject, sessions, selectProject, selectSession, navigateToMessage, clearTargetMessage, setAnalyticsCurrentView, onClose, t],
     );
 
     // Keyboard navigation
@@ -544,7 +579,7 @@ export const GlobalSearchModal = ({
             setResults([]);
             setLastSearchedQuery("");
             setSelectedIndex(0);
-            setSelectedProjectPath("all");
+            setProjectFilter(null);
             setMessageTypeFilter("all");
             setDateFilter(DEFAULT_DATE_FILTER);
             setSessionTitles({});
@@ -602,6 +637,26 @@ export const GlobalSearchModal = ({
         if (!isDateFilterPreset(value)) return;
         setDateFilter((prev) => ({ ...prev, preset: value }));
     }, []);
+
+    const handleProjectChange = (value: string) => {
+        const project = projects.find((p) => projectIdentityKey(p) === value);
+        setProjectFilter(project ? { provider: project.provider, path: project.path } : null);
+    };
+
+    // Same-named projects show where they are; the opaque path is a last resort.
+    const projectOptions = useMemo(() => {
+        const hints = collisionHints(
+            projects.map((project) => {
+                const providerLabel = getProviderLabel((key, fallback) => t(key, fallback), project.provider);
+                const location = project.actual_path || project.path;
+                return { label: project.name, hints: [location, `${providerLabel} · ${location}`, project.path] };
+            }),
+        );
+        return projects.map((project, index) => ({
+            value: projectIdentityKey(project),
+            label: hints[index] ? `${project.name} — ${hints[index]}` : project.name,
+        }));
+    }, [projects, t]);
 
     // Format timestamp
     const formatTimestamp = (timestamp: string): string => {
@@ -718,15 +773,18 @@ export const GlobalSearchModal = ({
                     {projects.length > 1 && (
                         <>
                             <Filter className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                            <Select value={selectedProjectPath} onValueChange={setSelectedProjectPath}>
+                            <Select
+                                value={projectFilter ? projectIdentityKey(projectFilter) : "all"}
+                                onValueChange={handleProjectChange}
+                            >
                                 <SelectTrigger className="h-7 text-xs border-border w-40">
                                     <SelectValue placeholder={t("globalSearch.allProjects")} />
                                 </SelectTrigger>
                                 <SelectContent>
                                     <SelectItem value="all">{t("globalSearch.allProjects")}</SelectItem>
-                                    {projects.map((project) => (
-                                        <SelectItem key={project.path} value={project.path}>
-                                            {project.name}
+                                    {projectOptions.map(({ value, label }) => (
+                                        <SelectItem key={value} value={value}>
+                                            {label}
                                         </SelectItem>
                                     ))}
                                 </SelectContent>
@@ -880,6 +938,11 @@ export const GlobalSearchModal = ({
                                                 </Badge>
                                             )}
                                             <span className="truncate">{group.label}</span>
+                                            {group.hint && (
+                                                <span className="truncate font-normal" title={group.hint}>
+                                                    {group.hint}
+                                                </span>
+                                            )}
                                         </div>
 
                                         {/* Results in this project */}
@@ -919,7 +982,7 @@ export const GlobalSearchModal = ({
                                                                 </span>
                                                             </div>
                                                             {(() => {
-                                                                const sessionName = getSessionName(result);
+                                                                const sessionName = getSessionName(result, group.project);
                                                                 return sessionName ? (
                                                                     <p className="flex items-center gap-1 text-xs text-muted-foreground/70 mb-0.5">
                                                                         <MessageSquare className="w-3 h-3 shrink-0" />

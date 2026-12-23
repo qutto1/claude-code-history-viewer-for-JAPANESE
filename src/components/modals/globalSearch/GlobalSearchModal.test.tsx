@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrictMode, type InputHTMLAttributes, type ReactNode } from "react";
 import { toast } from "sonner";
+import type { ClaudeMessage, ClaudeProject, ClaudeSession } from "@/types";
 import { GlobalSearchModal } from "./GlobalSearchModal";
 
 type MockProps = {
@@ -47,10 +48,11 @@ vi.mock("@/components/ui/select", () => ({
 const { mockApi, storeState, translate, useAppStoreMock } = vi.hoisted(() => {
     const state = {
         claudePath: "",
-        projects: [],
+        projects: [] as ClaudeProject[],
+        selectedProject: null as ClaudeProject | null,
         selectProject: vi.fn(),
         selectSession: vi.fn(),
-        sessions: [],
+        sessions: [] as ClaudeSession[],
         getSessionDisplayName: vi.fn(),
         activeProviders: ["claude"],
         navigateToMessage: vi.fn(),
@@ -421,6 +423,166 @@ describe("GlobalSearchModal keyboard ownership and pending searches", () => {
         expect(searchInput().value).toBe("");
         expect(screen.queryAllByText(/world/)).toHaveLength(0);
         expect(searchCalls()).toHaveLength(callsBefore);
+    });
+});
+
+describe("GlobalSearchModal project identity", () => {
+    const project = (path: string, extra: Partial<ClaudeProject> = {}): ClaudeProject => ({
+        name: "app",
+        path,
+        actual_path: path,
+        session_count: 1,
+        message_count: 1,
+        last_modified: "",
+        provider: "codex",
+        ...extra,
+    });
+    const session = (owner: ClaudeProject): ClaudeSession =>
+        ({
+            session_id: "shared-id",
+            actual_session_id: "shared-id",
+            file_path: `${owner.path}/session`,
+            project_name: owner.name,
+            message_count: 1,
+            provider: owner.provider,
+        }) as ClaudeSession;
+    const hit = (uuid: string, extra: Partial<ClaudeMessage> = {}) => ({
+        uuid,
+        sessionId: "shared-id",
+        timestamp: "2026-11-12T00:00:00Z",
+        type: "user",
+        provider: "codex",
+        projectName: "app",
+        content: `hello ${uuid}`,
+        ...extra,
+    });
+    const A = project("codex:///client-a/app", { actual_path: "/client-a/app" });
+    const B = project("codex:///client-b/app", { actual_path: "/client-b/app" });
+
+    /** Project paths whose sessions were requested by a click. */
+    const loadedPaths = () =>
+        mockApi.mock.calls
+            .filter(([command]) => command === "load_provider_sessions" || command === "load_project_sessions")
+            .map(([, args]) => (args as { projectPath: string }).projectPath);
+    const searchFilters = () =>
+        mockApi.mock.calls
+            .filter(([command]) => command === "search_all_providers")
+            .map(([, args]) => (args as { filters: unknown }).filters);
+
+    let hits: unknown[] = [];
+    let sessionsByPath: Record<string, ClaudeSession[]> = {};
+
+    beforeAll(() => {
+        Element.prototype.scrollIntoView ??= () => {};
+    });
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        storeState.claudePath = "/home/user/.claude";
+        storeState.activeProviders = ["claude", "codex"];
+        storeState.userMetadata.settings.wsl.enabled = false;
+        storeState.projects = [A, B];
+        storeState.selectedProject = A;
+        storeState.sessions = [session(A)];
+        hits = [];
+        sessionsByPath = { [A.path]: [session(A)], [B.path]: [session(B)] };
+        mockApi.mockImplementation(async (command: string, args: { projectPath: string }) =>
+            command === "search_all_providers" ? hits : (sessionsByPath[args.projectPath] ?? []),
+        );
+    });
+
+    afterEach(() => {
+        storeState.projects = [];
+        storeState.selectedProject = null;
+        storeState.sessions = [];
+    });
+
+    const search = async () => {
+        const view = render(<GlobalSearchModal isOpen onClose={vi.fn()} />);
+        fireEvent.change(screen.getByPlaceholderText("globalSearch.placeholder"), { target: { value: "hello" } });
+        await waitFor(() => expect(searchFilters().length).toBeGreaterThan(0));
+        return view;
+    };
+    /** Search, wait for the title sweep of the result groups, then click. */
+    const clickHit = async (uuid: string) => {
+        await search();
+        const row = await screen.findByText(new RegExp(uuid));
+        await act(async () => {});
+        mockApi.mockClear();
+        fireEvent.click(row);
+    };
+
+    it("sends the exact path of the chosen project and tells same-named ones apart in the list", async () => {
+        const view = await search();
+        const select = screen.getAllByRole("combobox")[0] as HTMLSelectElement;
+        const labels = Array.from(select.options, (option) => option.textContent);
+        expect(labels).toEqual(["globalSearch.allProjects", "app — /client-a/app", "app — /client-b/app"]);
+
+        fireEvent.change(select, { target: { value: select.options[2]!.value } });
+        await waitFor(() => expect(searchFilters().at(-1)).toEqual({ projectPaths: [B.path] }));
+        const calls = searchFilters().length;
+
+        // A periodic rescan replaces the project objects; that alone must not
+        // search again.
+        storeState.projects = [{ ...A }, { ...B }];
+        view.rerender(<GlobalSearchModal isOpen onClose={vi.fn()} />);
+        await act(async () => {});
+        expect(searchFilters().length).toBe(calls);
+    });
+
+    it("groups results by project path and shows where same-named projects are", async () => {
+        hits = [
+            hit("from-a", { projectPath: A.path }),
+            hit("from-b", { projectPath: B.path }),
+            hit("from-a-too", { projectPath: A.path }),
+        ];
+        await search();
+        await screen.findByText(/from-b/);
+        expect(screen.getAllByText("app (Codex CLI)")).toHaveLength(2);
+        expect(screen.getByText("/client-a/app")).toBeTruthy();
+        expect(screen.getByText("/client-b/app")).toBeTruthy();
+        const rows = Array.from(document.querySelectorAll("[data-index]"), (row) => row.textContent);
+        expect(rows[0]).toContain("from-a");
+        expect(rows[1]).toContain("from-a-too");
+        expect(rows[2]).toContain("from-b");
+    });
+
+    it("opens the exact project even when the open one holds a session with the same id", async () => {
+        hits = [hit("target", { projectPath: B.path })];
+        await clickHit("target");
+        await waitFor(() => expect(storeState.selectSession).toHaveBeenCalledWith(session(B)));
+        expect(storeState.selectProject).toHaveBeenCalledWith(B);
+        expect(loadedPaths()).toEqual([B.path]);
+        expect(storeState.navigateToMessage).toHaveBeenCalledWith("target", { history: "replace" });
+    });
+
+    it("reuses the open project's sessions when the result belongs to it", async () => {
+        hits = [hit("target", { projectPath: A.path })];
+        await clickHit("target");
+        await waitFor(() => expect(storeState.selectSession).toHaveBeenCalledWith(session(A)));
+        expect(loadedPaths()).toEqual([]);
+        expect(storeState.selectProject).not.toHaveBeenCalled();
+    });
+
+    it("never opens a same-named project for a path that is not in the list", async () => {
+        hits = [hit("target", { projectPath: "codex:///removed/app" })];
+        await clickHit("target");
+        await waitFor(() => expect(toast.error).toHaveBeenCalledWith("globalSearch.sessionNotFound"));
+        expect(loadedPaths()).toEqual([]);
+        expect(storeState.selectSession).not.toHaveBeenCalled();
+    });
+
+    it("still looks a result without a path up by session id, within its provider", async () => {
+        const other = project("/home/user/.claude/projects/app", { provider: "claude" });
+        storeState.projects = [other, A, B];
+        storeState.selectedProject = other;
+        storeState.sessions = [session(other)];
+        sessionsByPath = { [other.path]: [session(other)], [B.path]: [session(B)] };
+        hits = [hit("target")];
+        await clickHit("target");
+        await waitFor(() => expect(storeState.selectSession).toHaveBeenCalledWith(session(B)));
+        expect(storeState.selectProject).toHaveBeenCalledWith(B);
+        expect(loadedPaths()).not.toContain(other.path);
     });
 });
 

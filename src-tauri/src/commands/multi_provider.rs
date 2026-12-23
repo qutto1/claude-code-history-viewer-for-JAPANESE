@@ -1462,6 +1462,7 @@ mod tests {
             message_type: message_type.to_string(),
             content: Some(content),
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,

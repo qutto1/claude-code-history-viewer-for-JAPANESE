@@ -238,7 +238,8 @@ describe("isDateFilterPreset", () => {
 });
 
 describe("buildSearchFilters", () => {
-    const base = { selectedProjectPath: "all", messageTypeFilter: "all" as const };
+    const base = { selectedProject: null, messageTypeFilter: "all" as const };
+    const noDate = { preset: "all" as const, from: "", to: "" };
 
     it("sends no filters by default", () => {
         expect(buildSearchFilters({ ...base, dateFilter: { preset: "all", from: "", to: "" } }, NOW)).toEqual({
@@ -246,10 +247,10 @@ describe("buildSearchFilters", () => {
         });
     });
 
-    it("combines project (Windows path leaf), message type and date range", () => {
+    it("combines project path, message type and date range", () => {
         const result = buildSearchFilters(
             {
-                selectedProjectPath: "C:\\Users\\me\\.claude\\projects\\my-proj",
+                selectedProject: { provider: "claude", path: "C:\\Users\\me\\.claude\\projects\\my-proj" },
                 messageTypeFilter: "user",
                 dateFilter: { preset: "2d", from: "", to: "" },
             },
@@ -257,10 +258,28 @@ describe("buildSearchFilters", () => {
         );
         expect(result).toEqual({
             filters: {
-                projects: ["my-proj"],
+                projectPaths: ["C:\\Users\\me\\.claude\\projects\\my-proj"],
                 messageType: "user",
                 dateRange: [new Date(NOW.getTime() - 2 * DAY_MS).toISOString(), NOW.toISOString()],
             },
+        });
+    });
+
+    it("selects Claude and Codex projects by exact path", () => {
+        for (const selectedProject of [
+            { path: "/home/me/.claude/projects/-work-app" },
+            { provider: "codex" as const, path: "codex:///work/app" },
+        ]) {
+            expect(buildSearchFilters({ ...base, selectedProject, dateFilter: noDate }, NOW).filters).toEqual({
+                projectPaths: [selectedProject.path],
+            });
+        }
+    });
+
+    it("selects projects of providers whose results carry no path by folder name", () => {
+        const selectedProject = { provider: "gemini" as const, path: "C:\\Users\\me\\.gemini\\tmp\\my-proj" };
+        expect(buildSearchFilters({ ...base, selectedProject, dateFilter: noDate }, NOW).filters).toEqual({
+            projects: ["my-proj"],
         });
     });
 

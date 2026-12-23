@@ -8,8 +8,10 @@ use chrono::{DateTime, Utc};
 use lru::LruCache;
 use memmap2::Mmap;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
@@ -282,14 +284,29 @@ fn raw_line_may_match(raw: &[u8], matcher: &AhoCorasick) -> bool {
 /// that does not start with `projects_root` (the walk never yields one) is
 /// named after its parent directory instead.
 fn extract_project_name(projects_root: &Path, file_path: &Path) -> Option<String> {
-    let Ok(relative) = file_path.strip_prefix(projects_root) else {
+    if !file_path.starts_with(projects_root) {
         return project_name_from_parent(file_path);
-    };
-    let mut components = relative.components();
+    }
+    project_dir_name(projects_root, file_path)?
+        .to_str()
+        .map(str::to_string)
+}
+
+/// The path of the project a session file belongs to, spelled as the project
+/// list has it (`scan_projects` joins the same directory onto the same root).
+/// `None` for a file that belongs to no project under `projects_root`.
+fn extract_project_path(projects_root: &Path, file_path: &Path) -> Option<String> {
+    let name = project_dir_name(projects_root, file_path)?;
+    Some(projects_root.join(name).to_string_lossy().into_owned())
+}
+
+/// Name of the directory directly under `projects_root` that holds the file.
+fn project_dir_name<'a>(projects_root: &Path, file_path: &'a Path) -> Option<&'a OsStr> {
+    let mut components = file_path.strip_prefix(projects_root).ok()?.components();
     let first = components.next()?;
     // Nothing after the first component: it is the file itself.
     components.next()?;
-    first.as_os_str().to_str().map(str::to_string)
+    Some(first.as_os_str())
 }
 
 /// The parent directory's name, or for a `[session-id]/subagents/` file the
@@ -329,6 +346,7 @@ fn search_in_file(
     cancel: Option<&SearchCancelToken>,
 ) -> Option<Vec<ClaudeMessage>> {
     let project_name = extract_project_name(projects_root, file_path);
+    let project_path = extract_project_path(projects_root, file_path);
     let fallback_timestamp =
         fallback_timestamp.map(|mtime| DateTime::<Utc>::from(mtime).to_rfc3339());
 
@@ -432,6 +450,7 @@ fn search_in_file(
             message_type: log_entry.message_type,
             content: Some(message_content.content.clone()),
             project_name: project_name.clone(),
+            project_path: project_path.clone(),
             tool_use: log_entry.tool_use,
             tool_use_result: log_entry.tool_use_result,
             is_sidechain: log_entry.is_sidechain,
@@ -587,6 +606,12 @@ fn matches_filters(message: &ClaudeMessage, filters: &serde_json::Value) -> bool
         }
     }
 
+    if let Some(selected) = selected_project_path_keys(filters) {
+        if !is_selected_project_path(&selected, message.project_path.as_deref()) {
+            return false;
+        }
+    }
+
     if let Some(selected) = selected_projects(filters) {
         let Some(project_name) = message.project_name.as_deref() else {
             return false;
@@ -642,12 +667,60 @@ fn matches_filters(message: &ClaudeMessage, filters: &serde_json::Value) -> bool
 /// least one string. Shared by `matches_filters` and the pre-filter so the
 /// two can never read the filter differently.
 fn selected_projects(filters: &serde_json::Value) -> Option<Vec<&str>> {
-    let projects = filters.get("projects")?.as_array()?;
-    let selected: Vec<&str> = projects
+    selected_strings(filters, "projects")
+}
+
+/// The `projectPaths` filter as comparison keys (`project_path_key`), under
+/// the same rules as `selected_projects`: exact project paths, where
+/// `projects` holds folder names. With both present a message must pass both.
+fn selected_project_path_keys(filters: &serde_json::Value) -> Option<Vec<Cow<'_, str>>> {
+    let paths = selected_strings(filters, "projectPaths")?;
+    Some(paths.into_iter().map(project_path_key).collect())
+}
+
+/// Whether `path` is one of the selected keys. A message without a path never
+/// matches one: its name is no substitute.
+fn is_selected_project_path(selected: &[Cow<'_, str>], path: Option<&str>) -> bool {
+    path.is_some_and(|path| selected.contains(&project_path_key(path)))
+}
+
+/// String members of a filter array, or `None` when the key is absent or
+/// selects nothing.
+fn selected_strings<'a>(filters: &'a serde_json::Value, key: &str) -> Option<Vec<&'a str>> {
+    let selected: Vec<&str> = filters
+        .get(key)?
+        .as_array()?
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect();
     (!selected.is_empty()).then_some(selected)
+}
+
+/// Comparison key for a `projectPaths` entry or a message's `project_path`.
+///
+/// The identity stays opaque (a path or a provider URI such as `codex:///…`),
+/// but on Windows one directory has several spellings: `\` and `/` both
+/// separate components, letter case is not significant, and a canonicalized
+/// path carries a `\\?\` (or `\\?\UNC\`) verbatim prefix. The key folds those
+/// so a selected path matches however it was spelled. Elsewhere `\` is an
+/// ordinary filename character and case is significant, so the identity is
+/// its own key.
+fn project_path_key(path: &str) -> Cow<'_, str> {
+    project_path_key_for(path, cfg!(windows))
+}
+
+fn project_path_key_for(path: &str, windows: bool) -> Cow<'_, str> {
+    if !windows {
+        return Cow::Borrowed(path);
+    }
+    let (prefix, rest) = match path.strip_prefix(r"\\?\UNC\") {
+        Some(unc) => ("//", unc),
+        None => ("", path.strip_prefix(r"\\?\").unwrap_or(path)),
+    };
+    Cow::Owned(format!(
+        "{prefix}{}",
+        rest.replace('\\', "/").to_lowercase()
+    ))
 }
 
 /// `[start, end]` of a date range; a bound that does not parse is `None`.
@@ -673,7 +746,8 @@ fn date_range_bounds(filters: &serde_json::Value) -> Option<DateRangeBounds> {
 /// - project: every message of a file carries
 ///   `extract_project_name(projects_root, path)` (set in `search_in_file`
 ///   from the same root), so a file outside the selection is filtered out row
-///   by row anyway.
+///   by row anyway. The same holds for `extract_project_path` and a selection
+///   of project paths.
 /// - date: a file written more than `PREFILTER_MTIME_MARGIN_HOURS` before the
 ///   range starts has no message in it (rows without a timestamp take that
 ///   same mtime). An unparsable end rejects every message regardless.
@@ -683,6 +757,7 @@ fn date_range_bounds(filters: &serde_json::Value) -> Option<DateRangeBounds> {
 struct ScanPrefilter<'a> {
     projects_root: &'a Path,
     projects: Option<Vec<&'a str>>,
+    project_paths: Option<Vec<Cow<'a, str>>>,
     written_before_cutoff: Option<SystemTime>,
 }
 
@@ -697,6 +772,7 @@ impl<'a> ScanPrefilter<'a> {
         Self {
             projects_root,
             projects: selected_projects(filters),
+            project_paths: selected_project_path_keys(filters),
             written_before_cutoff,
         }
     }
@@ -709,6 +785,12 @@ impl<'a> ScanPrefilter<'a> {
             let in_selection = extract_project_name(self.projects_root, path)
                 .is_some_and(|name| projects.contains(&name.as_str()));
             if !in_selection {
+                return true;
+            }
+        }
+        if let Some(selected) = &self.project_paths {
+            let project_path = extract_project_path(self.projects_root, path);
+            if !is_selected_project_path(selected, project_path.as_deref()) {
                 return true;
             }
         }
@@ -2281,6 +2363,14 @@ mod tests {
             .unwrap();
         assert_eq!(uuids(&unfiltered), ["l1"]);
         assert_eq!(unfiltered[0].project_name, None);
+        assert_eq!(unfiltered[0].project_path, None);
+        for path in [&projects, &loose] {
+            let by_path = serde_json::json!({ "projectPaths": [path.to_string_lossy()] });
+            let hits = search_with(&temp_dir, "looseProbe16", by_path, None)
+                .await
+                .unwrap();
+            assert!(hits.is_empty(), "got {:?}", uuids(&hits));
+        }
 
         let warm = search_with(&temp_dir, "looseProbe16", selected, None)
             .await
@@ -2548,6 +2638,192 @@ mod tests {
         assert_eq!(*checks.lock().unwrap(), [0, CANCEL_CHECK_INTERVAL]);
         assert!(files.iter().all(|file| test_scan_count(file) == 0));
         assert!(!cached_entry_exists(&temp_dir, "sigProbe11"));
+    }
+
+    // ---- Project paths ----
+
+    fn project_path_of(root: &Path, name: &str) -> String {
+        root.join("projects")
+            .join(name)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// A hit names its project exactly as the project list does; a click on
+    /// it and a project filter both compare the two.
+    #[tokio::test]
+    async fn test_search_hits_carry_the_path_of_the_scanned_project() {
+        let temp_dir = TempDir::new().unwrap();
+        let projects = temp_dir.path().join("projects");
+        write_session(
+            &projects.join("-work-app"),
+            "main.jsonl",
+            &[create_sample_user_message("main", "s", "pathProbe1")],
+        );
+        write_session(
+            &projects.join("-work-app").join("s").join("subagents"),
+            "agent-1.jsonl",
+            &[create_sample_user_message("agent", "s", "pathProbe1")],
+        );
+
+        let scanned = crate::commands::project::scan_projects_blocking(
+            temp_dir.path().to_string_lossy().to_string(),
+        );
+        assert_eq!(scanned.len(), 1);
+        let hits = search_with(
+            &temp_dir,
+            "pathProbe1",
+            serde_json::json!({ "projectPaths": [scanned[0].path] }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(uuids(&hits), ["agent", "main"]);
+        for hit in &hits {
+            assert_eq!(hit.project_path.as_ref(), Some(&scanned[0].path));
+            assert_eq!(hit.project_name.as_deref(), Some("-work-app"));
+        }
+        assert_eq!(
+            serde_json::to_value(&hits[0]).unwrap()["projectPath"],
+            serde_json::json!(scanned[0].path)
+        );
+    }
+
+    /// Two Claude directories holding a project of the same name.
+    #[tokio::test]
+    async fn test_project_path_filter_tells_same_named_projects_apart() {
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let [first_file, second_file] =
+            [(&first, "first"), (&second, "second")].map(|(dir, id)| {
+                write_session(
+                    &dir.path().join("projects").join("same"),
+                    "s.jsonl",
+                    &[create_sample_user_message(id, "s", "pathProbe2")],
+                )
+            });
+        // Spelled with `/`: mixed separators on Windows.
+        let selected = serde_json::json!({
+            "projectPaths": [format!("{}/projects/same", first.path().to_string_lossy())]
+        });
+
+        // Cold, then served from the cache.
+        for _ in 0..2 {
+            let hits = search_with(&first, "pathProbe2", selected.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(uuids(&hits), ["first"]);
+            let other = search_with(&second, "pathProbe2", selected.clone(), None)
+                .await
+                .unwrap();
+            assert!(other.is_empty(), "got {:?}", uuids(&other));
+        }
+        assert_eq!(test_scan_count(&first_file), 1);
+        assert_eq!(test_scan_count(&second_file), 0, "pre-filtered, never read");
+
+        // The name still selects both.
+        for (dir, file) in [(&first, &first_file), (&second, &second_file)] {
+            let by_name = serde_json::json!({ "projects": ["same"] });
+            let hits = search_with(dir, "pathProbe2", by_name, None).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(test_scan_count(file), 1);
+        }
+        // Read by the wider search; the path filter still holds on the cache.
+        let warm = search_with(&second, "pathProbe2", selected, None)
+            .await
+            .unwrap();
+        assert!(warm.is_empty(), "got {:?}", uuids(&warm));
+    }
+
+    #[tokio::test]
+    async fn test_project_path_filter_combines_with_the_name_filter() {
+        let temp_dir = TempDir::new().unwrap();
+        let [alpha, beta] = ["alpha", "beta"].map(|name| {
+            write_session(
+                &temp_dir.path().join("projects").join(name),
+                "s.jsonl",
+                &[create_sample_user_message(name, "s", "pathProbe3")],
+            )
+        });
+        let alpha_path = project_path_of(temp_dir.path(), "alpha");
+
+        // Both must hold, and a path outside this root selects nothing here.
+        for filters in [
+            serde_json::json!({ "projects": ["beta"], "projectPaths": [alpha_path] }),
+            serde_json::json!({ "projectPaths": ["codex:///work/alpha"] }),
+        ] {
+            let hits = search_with(&temp_dir, "pathProbe3", filters, None)
+                .await
+                .unwrap();
+            assert!(hits.is_empty(), "got {:?}", uuids(&hits));
+        }
+        assert_eq!((test_scan_count(&alpha), test_scan_count(&beta)), (0, 0));
+
+        // An empty selection is no restriction.
+        let empty = serde_json::json!({ "projectPaths": [] });
+        let hits = search_with(&temp_dir, "pathProbe3", empty, None)
+            .await
+            .unwrap();
+        assert_eq!(uuids(&hits), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn test_project_path_key_folds_windows_spellings() {
+        let key = |path: &str| project_path_key_for(path, true).into_owned();
+        for spelling in [
+            r"C:\Users\me\.claude\projects\-work-app",
+            r"c:\USERS\me/.claude\projects/-work-app",
+            r"\\?\C:\Users\me\.claude\projects\-work-app",
+        ] {
+            assert_eq!(key(spelling), "c:/users/me/.claude/projects/-work-app");
+        }
+        for spelling in [
+            r"\\wsl.localhost\Ubuntu\home\me\.claude\projects\-work-app",
+            r"\\wsl.localhost\Ubuntu/home\me/.claude/projects\-work-app",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\me\.claude\projects\-work-app",
+        ] {
+            assert_eq!(
+                key(spelling),
+                "//wsl.localhost/ubuntu/home/me/.claude/projects/-work-app"
+            );
+        }
+        assert_eq!(key(r"codex:///C:\work\app"), key("codex:///c:/work/app"));
+        assert_ne!(key(r"C:\work\app"), key(r"C:\work\app2"));
+    }
+
+    #[test]
+    fn test_project_path_key_keeps_posix_paths_exact() {
+        let key = |path| project_path_key_for(path, false);
+        assert_eq!(key("/work/app"), "/work/app");
+        // `\` is a filename character and case is significant off Windows.
+        assert_ne!(key(r"/work\app"), key("/work/app"));
+        assert_ne!(key("/Work/app"), key("/work/app"));
+    }
+
+    fn kept_by_path_filter(stored: Option<&str>, selected: &str) -> usize {
+        let message: ClaudeMessage = serde_json::from_value(serde_json::json!({
+            "uuid": "u", "sessionId": "s", "timestamp": "", "type": "user",
+            "projectName": "app", "projectPath": stored, "content": "needle"
+        }))
+        .unwrap();
+        let filters = serde_json::json!({ "projectPaths": [selected] });
+        apply_search_filters(vec![message], &filters).len()
+    }
+
+    #[test]
+    fn test_path_filter_matches_the_platform_spellings_of_a_path() {
+        let kept = |stored: &str, selected: &str| kept_by_path_filter(Some(stored), selected);
+        assert_eq!(kept("/work/app", "/work/app"), 1);
+        assert_eq!(kept("/work/app", "/work/other"), 0);
+        let on_windows = usize::from(cfg!(windows));
+        assert_eq!(kept(r"C:\work\app", "C:/work/app"), on_windows);
+        assert_eq!(kept(r"C:\work\app", r"c:\work/app"), on_windows);
+        assert_eq!(kept(r"C:\work\app", r"C:\work\app"), 1);
+    }
+
+    #[test]
+    fn test_path_filter_drops_a_message_without_a_path() {
+        assert_eq!(kept_by_path_filter(None, "codex:///work/app"), 0);
     }
 
     // ---- Raw-line pre-check ----

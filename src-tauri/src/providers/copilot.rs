@@ -400,6 +400,7 @@ mod tests {
             message_type: "user".to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,

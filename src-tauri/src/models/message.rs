@@ -156,6 +156,11 @@ pub struct ClaudeMessage {
     /// Project name (extracted from file path during search)
     #[serde(rename = "projectName", skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
+    /// Opaque project path/URI, qualified by provider: `path` of the project
+    /// list entry a search hit belongs to. Absent where a provider's search
+    /// does not report one.
+    #[serde(rename = "projectPath", skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
     #[serde(rename = "toolUse")]
     pub tool_use: Option<serde_json::Value>,
     #[serde(rename = "toolUseResult")]
@@ -466,6 +471,7 @@ mod tests {
             message_type: "user".to_string(),
             content: Some(json!("Hello, Claude!")),
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: Some(false),
@@ -513,6 +519,7 @@ mod tests {
             message_type: "user".to_string(),
             content: None,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,

@@ -547,12 +547,18 @@ pub(crate) fn parse_rollout_file(canonical_path: &Path) -> Result<Vec<ClaudeMess
     Ok(messages)
 }
 
-fn project_name_for_rollout(rollout_path: &Path) -> Option<String> {
-    let cwd = extract_session_cwd(rollout_path).ok().flatten()?;
-    Path::new(&cwd)
+/// Name and path of the project a rollout belongs to, as
+/// [`scan_projects_from_path`] lists it.
+fn project_identity_for_rollout(rollout_path: &Path) -> (String, String) {
+    let cwd = extract_session_cwd(rollout_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "unknown".to_string());
+    let name = Path::new(&cwd)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
-        .or_else(|| (!cwd.is_empty()).then_some(cwd))
+        .unwrap_or_else(|| cwd.clone());
+    (name, format!("codex://{cwd}"))
 }
 
 fn bytes_contain_query_case_insensitive(haystack: &[u8], query: &[u8]) -> bool {
@@ -710,9 +716,10 @@ pub fn search(query: &str, limit: usize, filters: &Value) -> Result<Vec<ClaudeMe
             .collect();
 
         if !file_results.is_empty() {
-            let project_name = project_name_for_rollout(&rollout_path);
+            let (project_name, project_path) = project_identity_for_rollout(&rollout_path);
             for msg in &mut file_results {
-                msg.project_name.clone_from(&project_name);
+                msg.project_name = Some(project_name.clone());
+                msg.project_path = Some(project_path.clone());
             }
         }
         apply_search_filters(file_results, filters)
@@ -3883,6 +3890,66 @@ mod tests {
             results[0].project_name.as_deref(),
             Some("windows_remote_dev")
         );
+    }
+
+    /// Hits carry the path the project list shows, so projects sharing a
+    /// folder name stay apart; a rollout without a cwd belongs to the
+    /// `unknown` project, as in the list.
+    #[test]
+    #[serial]
+    fn search_distinguishes_same_named_project_paths_before_limit() {
+        let tmp = TempDir::new().expect("temp dir");
+        let sessions_dir = tmp.path().join("sessions/2026/08/13");
+        fs::create_dir_all(&sessions_dir).expect("sessions directory");
+        for (id, cwd, hour) in [
+            ("selected", "/work/client-a/app", "08"),
+            ("newer", "/work/client-b/app", "09"),
+        ] {
+            write_rollout_lines(
+                &sessions_dir,
+                &format!("rollout-2026-08-13T{hour}-00-00-{id}.jsonl"),
+                &[
+                    session_meta_line_with(&format!("2026-08-13T{hour}:00:00Z"), id, cwd),
+                    user_message_line(&format!("2026-08-13T{hour}:00:01Z"), "shared needle"),
+                ],
+            );
+        }
+        write_rollout_lines(
+            &sessions_dir,
+            "rollout-2026-08-13T10-00-00-019cf000-dddd-7000-8000-f986e7b4c56a.jsonl",
+            &[user_message_line("2026-08-13T10:00:01Z", "shared needle")],
+        );
+        let _guard = EnvVarGuard::set("CODEX_HOME", tmp.path());
+
+        let mut scanned: Vec<(String, String)> = scan_projects()
+            .expect("scan")
+            .into_iter()
+            .map(|project| (project.path, project.name))
+            .collect();
+        scanned.sort();
+        let mut found: Vec<(String, String)> = search("needle", 10, &json!({}))
+            .expect("search")
+            .into_iter()
+            .map(|hit| {
+                (
+                    hit.project_path.expect("project path"),
+                    hit.project_name.expect("project name"),
+                )
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, scanned);
+
+        for (path, expected) in [
+            ("codex:///work/client-a/app", Some("selected")),
+            ("codex:///missing/app", None),
+        ] {
+            let hits = search("needle", 1, &json!({ "projectPaths": [path] })).expect("search");
+            assert_eq!(hits.first().map(|hit| hit.session_id.as_str()), expected);
+        }
+        // A name still selects every project of that name.
+        let by_name = search("needle", 10, &json!({ "projects": ["app"] })).expect("search");
+        assert_eq!(by_name.len(), 2);
     }
 
     #[test]

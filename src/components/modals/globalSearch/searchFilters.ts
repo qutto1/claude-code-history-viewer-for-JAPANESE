@@ -1,15 +1,30 @@
+import type { ClaudeProject, ProviderId } from "@/types";
+import { getPathLeaf } from "@/utils/pathUtils";
 import { buildDateRange, type DateFilterSelection, type DateRangeError } from "./dateRangeFilter";
 
 export type MessageTypeFilter = "all" | "user" | "assistant";
 
+/** What identifies the project a search is narrowed to. */
+export type SelectedSearchProject = Pick<ClaudeProject, "provider" | "path">;
+
+/**
+ * Providers whose search results carry the same opaque path as the project
+ * list. The others report a folder name at most.
+ */
+const PROJECT_PATH_PROVIDERS: readonly ProviderId[] = ["claude", "codex"];
+
 export interface SearchFilterState {
-    selectedProjectPath: string;
+    /** Null searches every project. */
+    selectedProject: SelectedSearchProject | null;
     messageTypeFilter: MessageTypeFilter;
     dateFilter: DateFilterSelection;
 }
 
 export interface SearchFilters {
+    /** Folder names. */
     projects?: string[];
+    /** Exact project paths, as the project list has them. */
+    projectPaths?: string[];
     messageType?: "user" | "assistant";
     dateRange?: [string, string];
 }
@@ -23,10 +38,10 @@ export interface BuildSearchFiltersResult {
 /** Translate the modal's filter state into the backend `filters` payload. */
 export const buildSearchFilters = (state: SearchFilterState, now: Date): BuildSearchFiltersResult => {
     const filters: SearchFilters = {};
-    if (state.selectedProjectPath !== "all") {
-        // Backend matches by directory name (last path segment), not full path
-        const dirName = state.selectedProjectPath.split(/[\\/]/).pop() || state.selectedProjectPath;
-        filters.projects = [dirName];
+    if (state.selectedProject != null) {
+        const { path, provider = "claude" } = state.selectedProject;
+        if (PROJECT_PATH_PROVIDERS.includes(provider)) filters.projectPaths = [path];
+        else filters.projects = [getPathLeaf(path) || path];
     }
     if (state.messageTypeFilter !== "all") {
         filters.messageType = state.messageTypeFilter;

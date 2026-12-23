@@ -185,6 +185,7 @@ impl MessageBuilder {
             message_type: self.message_type.unwrap_or_else(|| "user".to_string()),
             content: self.content,
             project_name: None,
+            project_path: None,
             tool_use: None,
             tool_use_result: None,
             is_sidechain: None,
