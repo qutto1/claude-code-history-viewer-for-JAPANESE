@@ -773,14 +773,25 @@ handler_json!(
     get_session_subagents,
     SessionPathParam,
     |p: SessionPathParam| async move {
-        // OpenCode / Kilo subagents are read by provider id. A Copilot session
-        // is confined to Copilot's own session folder by its reader.
-        if !crate::providers::copilot_cli::is_session_path(&p.session_path) {
-            require_history_path_or_provider_uri(&p.session_path)?;
-        }
-        commands::session::get_session_subagents(p.session_path).await
+        let is_copilot = crate::providers::copilot_cli::is_session_path(&p.session_path);
+        subagents_of(&p.session_path, is_copilot)
     }
 );
+
+/// `is_copilot` is judged once: a session let past the history root check as
+/// Copilot's goes to Copilot's reader, which is confined to Copilot's own
+/// session folder, and to nothing else. `OpenCode` / Kilo subagents are read
+/// by provider id.
+fn subagents_of(
+    session_path: &str,
+    is_copilot: bool,
+) -> Result<Vec<commands::session::SubagentSession>, String> {
+    if is_copilot {
+        return commands::session::copilot_subagents(session_path);
+    }
+    require_history_path_or_provider_uri(session_path)?;
+    commands::session::non_copilot_subagents(session_path)
+}
 
 handler_json!(
     search_messages,
@@ -2454,5 +2465,23 @@ mod provider_uri_scope_tests {
         let nested = ask(format!("{session}#agent=a1")).await.ok().unwrap().0;
         assert_eq!(nested, serde_json::json!([]));
         assert_eq!(error_of(ask(elsewhere).await).as_deref(), Some(OUTSIDE));
+    }
+
+    /// The route judges once whether a session is Copilot's. When its file
+    /// goes away right after, the unchecked path must not reach the file scan.
+    #[tokio::test]
+    #[serial]
+    async fn a_session_judged_as_copilot_is_only_read_as_copilot() {
+        let home = crate::test_utils::SandboxHome::new();
+        let session = home.path().join(".copilot/session-state/s1/events.jsonl");
+        let scanned = session.with_extension("").join("subagents");
+        std::fs::create_dir_all(&scanned).unwrap();
+        std::fs::write(scanned.join("agent-a1.jsonl"), "{}\n").unwrap();
+
+        let session = session.to_string_lossy().to_string();
+        let listed = subagents_of(&session, true);
+        assert!(listed.is_err(), "{} runs listed", listed.unwrap().len());
+        let checked = subagents_of(&session, false);
+        assert_eq!(checked.err().as_deref(), Some(OUTSIDE));
     }
 }

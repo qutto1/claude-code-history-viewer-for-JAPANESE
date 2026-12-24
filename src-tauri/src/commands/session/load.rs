@@ -2257,7 +2257,7 @@ fn kilo_subagents(session_path: &str) -> Vec<SubagentSession> {
 /// Copilot writes into the same file. Each opens as
 /// `<events.jsonl>#agent=<agentId>` through the Copilot reader and is linked
 /// to the `task` call that started it.
-fn copilot_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
+pub(crate) fn copilot_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
     Ok(crate::providers::copilot_cli::load_subagents(session_path)?
         .into_iter()
         .map(|run| SubagentSession {
@@ -2277,22 +2277,26 @@ fn copilot_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String>
 /// Returns subagent sessions for a given parent session file.
 #[tauri::command]
 pub async fn get_session_subagents(session_path: String) -> Result<Vec<SubagentSession>, String> {
+    if crate::providers::copilot_cli::is_session_path(&session_path) {
+        return copilot_subagents(&session_path);
+    }
+    non_copilot_subagents(&session_path)
+}
+
+/// The subagents of a session that is not Copilot's.
+pub(crate) fn non_copilot_subagents(session_path: &str) -> Result<Vec<SubagentSession>, String> {
     // OpenCode keeps subagent runs as child rows in SQLite rather than as
     // sidechain files beside the parent, so the file scan below has nothing to
     // find and the absolute-path check would reject the URI outright (#560).
     if session_path.starts_with("opencode://") {
-        return Ok(opencode_subagents(&session_path));
+        return Ok(opencode_subagents(session_path));
     }
 
     if session_path.starts_with("kilo://") {
-        return Ok(kilo_subagents(&session_path));
+        return Ok(kilo_subagents(session_path));
     }
 
-    if crate::providers::copilot_cli::is_session_path(&session_path) {
-        return copilot_subagents(&session_path);
-    }
-
-    let path = PathBuf::from(&session_path);
+    let path = PathBuf::from(session_path);
     if !path.is_absolute() {
         return Err("session_path must be an absolute path".to_string());
     }
