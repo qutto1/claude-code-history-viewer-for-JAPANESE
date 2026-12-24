@@ -1224,6 +1224,12 @@ mod tests {
         assert_eq!(a.activity_data, b.activity_data, "activity_data");
         assert_eq!(a.model_usage, b.model_usage, "model_usage");
         assert_eq!(
+            context_buckets(&a.model_context_usage),
+            context_buckets(&b.model_context_usage),
+            "model_context_usage"
+        );
+        assert_eq!(a.model_costs, b.model_costs, "model_costs");
+        assert_eq!(
             a.session_duration_minutes, b.session_duration_minutes,
             "session_duration_minutes"
         );
@@ -1231,6 +1237,31 @@ mod tests {
         assert_eq!(a.last_message, b.last_message, "last_message");
         assert_eq!(a.project_name, b.project_name, "project_name");
         assert_eq!(a.provider, b.provider, "provider");
+    }
+
+    /// Every context bucket: (model key, tier) -> (total, input, output,
+    /// cache write, its 5-minute and 1-hour shares, cache read, reasoning).
+    fn context_buckets(usage: &ModelContextUsageMap) -> BTreeMap<(String, u64), [u64; 8]> {
+        usage
+            .iter()
+            .flat_map(|(model, buckets)| {
+                buckets.values().map(move |b| {
+                    (
+                        (model.clone(), b.min_context_tokens),
+                        [
+                            b.token_count,
+                            b.input_tokens,
+                            b.output_tokens,
+                            b.cache_creation_tokens,
+                            b.cache_creation_tokens_5m,
+                            b.cache_creation_tokens_1h,
+                            b.cache_read_tokens,
+                            b.reasoning_tokens,
+                        ],
+                    )
+                })
+            })
+            .collect()
     }
 
     /// `timestamps` is intentionally not compared: the aggregation phase in
@@ -1449,6 +1480,85 @@ mod tests {
                 .expect("scan produces stats");
                 assert_global_stats_eq(&composed, &scanned);
             }
+        }
+    }
+
+    /// Haiku 5.5 row (long-context above 100,000 prompt tokens) whose usage
+    /// object is given verbatim.
+    fn haiku_line(uuid: &str, mid: &str, ts: &str, usage: &str, extra: &str) -> String {
+        format!(
+            r#"{{"uuid":"{uuid}","sessionId":"s1","timestamp":"{ts}","type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ok"}}],"id":"{mid}","model":"claude-haiku-5-5","usage":{usage}}}{extra}}}"#
+        )
+    }
+
+    #[test]
+    /// The cold global scan splits a model by service tier, long-context tier
+    /// and 1-hour cache writes exactly as the cached composition does.
+    fn test_global_scan_and_composition_agree_on_pricing_buckets() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let project_dir = temp_dir.path().join("demo-project");
+        fs::create_dir_all(&project_dir).expect("project dir");
+        let file = project_dir.join("session-tiered.jsonl");
+        let long = |output: u64| {
+            format!(
+                r#"{{"input_tokens":10,"output_tokens":{output},"cache_read_input_tokens":100000,"cache_creation_input_tokens":200,"cache_creation":{{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":150}},"service_tier":"priority"}}"#
+            )
+        };
+        write_session(
+            &file,
+            &[
+                // streamed turn: the final row only adds output
+                haiku_line("h1", "m1", "2025-03-01T10:00:00Z", &long(3), ""),
+                haiku_line("h2", "m1", "2025-03-01T10:00:01Z", &long(40), ""),
+                haiku_line(
+                    "h3",
+                    "m2",
+                    "2025-03-01T10:05:00Z",
+                    r#"{"input_tokens":20,"output_tokens":7,"service_tier":"priority"}"#,
+                    "",
+                ),
+                haiku_line(
+                    "h4",
+                    "m3",
+                    "2025-03-02T09:00:00Z",
+                    r#"{"input_tokens":100001,"output_tokens":5}"#,
+                    r#","costUSD":0.5"#,
+                ),
+            ],
+        );
+        let fast = "claude-haiku-5-5\u{1f}fast".to_string();
+        let expected: BTreeMap<(String, u64), [u64; 8]> = [
+            ((fast.clone(), 0), [27, 20, 7, 0, 0, 0, 0, 0]),
+            ((fast, 100_001), [100_250, 10, 40, 200, 50, 150, 100_000, 0]),
+            (
+                ("claude-haiku-5-5".to_string(), 100_001),
+                [100_006, 100_001, 5, 0, 0, 0, 0, 0],
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let name = claude_session_project_name(&file);
+        let mode = StatsMode::BillingTotal;
+        let aggregate = build_global_file_aggregate(&file, mode).expect("aggregate builds");
+        let filters: [FilterRange; 2] = [
+            (None, None),
+            (
+                Some(dt("2025-03-01T00:00:00Z")),
+                Some(dt("2025-03-02T23:59:59.999Z")),
+            ),
+        ];
+        for (s, e) in &filters {
+            let Composed::Ready(composed) =
+                compose_global(&aggregate, name.clone(), s.as_ref(), e.as_ref())
+            else {
+                panic!("day-aligned filter must compose from daily buckets");
+            };
+            let scanned =
+                scan_session_file_for_global_stats(&file, &name, mode, s.as_ref(), e.as_ref())
+                    .expect("scan produces stats");
+            assert_eq!(context_buckets(&scanned.model_context_usage), expected);
+            assert_global_stats_eq(&composed, &scanned);
         }
     }
 

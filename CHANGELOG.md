@@ -13,6 +13,9 @@ number appearing in the fork entries does not imply an upstream release of the s
 
 ## [1.32.2-fork.8] - Unreleased
 
+### Fixed
+- Global statistics apply long-context, 1-hour cache-write and fast-tier prices to every provider, and to Claude sessions whose date filter cuts through a day. The estimated global cost can go up; model rows there are now split by service tier, as in project statistics. (upstream #902, partial)
+
 ### Changed
 - The built-in updater is built without its optional zip support, which removes the `zip` 4.2.0 dependency. The release workflow's update formats (NSIS installer, AppImage, macOS tarball) do not use it; an update shipped as a `.zip` or `.AppImage.tar.gz` could no longer be installed. (#811)
 
