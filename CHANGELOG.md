@@ -11,6 +11,11 @@ listed first. Every entry without a `-fork` suffix is upstream
 `jhlee0409/claude-code-history-viewer` and is left exactly as upstream wrote it; a version
 number appearing in the fork entries does not imply an upstream release of the same number.
 
+## [1.32.2-fork.8] - Unreleased
+
+### Changed
+- The built-in updater is built without its optional zip support, which removes the `zip` 4.2.0 dependency. The release workflow's update formats (NSIS installer, AppImage, macOS tarball) do not use it; an update shipped as a `.zip` or `.AppImage.tar.gz` could no longer be installed. (#811)
+
 ## [1.32.2-fork.7] - 2026-12-24
 
 Fork release: fixes picked from upstream 1.32.2–2.2.6 for problems this fork still had. Upstream's v2 redesign and rename to Omnilogue are not merged.

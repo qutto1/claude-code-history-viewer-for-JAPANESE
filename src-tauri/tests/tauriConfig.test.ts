@@ -547,3 +547,28 @@ describe('Configuration File Integration Tests', () => {
     expect(() => fs.accessSync(configPath, fs.constants.R_OK)).not.toThrow();
   });
 });
+
+// The updater's optional `zip` feature is what pulled zip 4.2.0 into this
+// build. The release workflow's latest.json only offers formats that need no
+// extraction through it: the raw NSIS installer, the raw AppImage and the macOS
+// tarball (whose tar/flate2 support does not depend on the feature).
+describe('Updater build features', () => {
+  const read = (file: string) =>
+    fs.readFileSync(path.join(__dirname, '..', file), 'utf-8').replace(/\r\n/g, '\n');
+
+  it('should build the updater without its optional zip support', () => {
+    const line = read('Cargo.toml').match(/^tauri-plugin-updater\s*=.*$/m)?.[0];
+
+    expect(line).toContain('default-features = false');
+    expect(line).toMatch(/features = \["rustls-tls"\]/);
+  });
+
+  it('should not lock a zip dependency for the updater', () => {
+    const updater = read('Cargo.lock')
+      .split('\n[[package]]\n')
+      .find((block) => block.includes('name = "tauri-plugin-updater"\n'));
+
+    expect(updater).toBeDefined();
+    expect(updater).not.toMatch(/^ "zip[" ]/m);
+  });
+});

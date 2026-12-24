@@ -29,7 +29,9 @@ tauri = { version = "2.11.2", features = [] }
 tauri-plugin-log = "2.9.0"
 tauri-plugin-dialog = "2.7.1"
 tauri-plugin-store = "2.4.3"
-tauri-plugin-updater = "2.10.1"
+# The release manifest offers a raw NSIS installer, a raw AppImage and a macOS
+# tarball, so the optional zip extraction support (and zip 4.x) stays off.
+tauri-plugin-updater = { version = "2.10.1", default-features = false, features = ["rustls-tls"] }
 tauri-plugin-process = "2.3.1"
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-os = "2.3.2"
