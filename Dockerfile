@@ -25,6 +25,8 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY src-tauri/ src-tauri/
+# The price table is embedded at compile time (stats/rate_periods.rs)
+COPY src/data/model-pricing.json src/data/
 # rust-embed reads dist/ at compile time
 COPY --from=frontend /app/dist dist/
 WORKDIR /app/src-tauri

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { calculateGlobalCostSummary } from "@/components/AnalyticsDashboard/utils/globalCalculations";
+import ratePeriodCases from "@/test/fixtures/ratePeriods.json";
 import {
   calculateMessageCost,
   formatCostCompact,
@@ -406,5 +408,63 @@ describe("cost formatting", () => {
     expect(
       formatCostDetailLabel(costOf({ isListPriceEstimate: true, isLowerBound: true })),
     ).toBe("≥~$0.026");
+  });
+});
+
+describe("calculateMessageCost — rates of the message's day", () => {
+  const usage = { input_tokens: 1_000_000, output_tokens: 1_000_000 };
+  const costAt = (model: string, timestamp?: string, provider?: "codex" | "copilot") =>
+    calculateMessageCost({ model, usage, timestamp, provider })?.cost;
+
+  it("prices a message at the rates in effect on its UTC day", () => {
+    // gemini-4-carbon: 2 / 10 through 2026-11-30, then 4 / 20.
+    expect(costAt("gemini-4-carbon", "2026-11-30T23:59:59Z")).toBeCloseTo(12, 10);
+    expect(costAt("gemini-4-carbon", "2026-12-01T08:00:00+09:00")).toBeCloseTo(12, 10);
+    expect(costAt("gemini-4-carbon", "2026-12-01T00:00:00Z")).toBeCloseTo(24, 10);
+    // gpt-5.6-sol above 272k: 8 / 30, then 10 / 45.
+    expect(costAt("gpt-5.6-sol", "2026-11-30T10:00:00Z", "codex")).toBeCloseTo(38, 10);
+    expect(costAt("gpt-5.6-sol", "2026-12-02T10:00:00Z", "codex")).toBeCloseTo(55, 10);
+  });
+
+  it("uses the latest rates without a timestamp", () => {
+    expect(costAt("gemini-4-carbon")).toBeCloseTo(24, 10);
+  });
+
+  it("applies the period to a Copilot list-price estimate too", () => {
+    expect(costAt("copilot/gemini-4-carbon", "2026-11-15T10:00:00Z", "copilot")).toBeCloseTo(12, 10);
+  });
+
+  it("agrees with the statistics for a request of the same period", () => {
+    for (const { model, timestamp, until } of ratePeriodCases) {
+      const tokens = { input_tokens: 300_000, output_tokens: 5_000, cache_read_input_tokens: 2_000 };
+      const message = calculateMessageCost({ model, usage: tokens, timestamp: timestamp ?? undefined });
+      // The bucket the backend builds for the same row.
+      const total = calculateGlobalCostSummary(
+        [
+          {
+            model_name: model,
+            token_count: 307_000,
+            input_tokens: 300_000,
+            output_tokens: 5_000,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 2_000,
+            context_breakdown: [
+              {
+                min_context_tokens: 302_000,
+                rates_until: until ?? undefined,
+                token_count: 307_000,
+                input_tokens: 300_000,
+                output_tokens: 5_000,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 2_000,
+                reasoning_tokens: 0,
+              },
+            ],
+          },
+        ],
+        307_000,
+      );
+      expect(message?.cost ?? 0, `${model} at ${timestamp}`).toBeCloseTo(total.totalEstimatedCost, 10);
+    }
   });
 });

@@ -84,4 +84,19 @@ describe("MessageGutter cost label", () => {
     );
     expect(screen.getByText("$0.0")).toBeInTheDocument();
   });
+
+  it("prices a turn at the rates of its own day", () => {
+    const turn = (timestamp: string) =>
+      copilotTurn({
+        provider: "codex",
+        model: "gemini-4-carbon",
+        usage: { input_tokens: 1_000_000, output_tokens: 0 },
+        timestamp,
+      });
+    const { unmount } = render(<MessageGutter message={turn("2026-11-30T12:00:00Z")} />);
+    expect(screen.getByText("$2.0")).toBeInTheDocument();
+    unmount();
+    render(<MessageGutter message={turn("2026-12-01T12:00:00Z")} />);
+    expect(screen.getByText("$4.0")).toBeInTheDocument();
+  });
 });

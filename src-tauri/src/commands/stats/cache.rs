@@ -52,6 +52,15 @@
 //! cold scan itself is already nondeterministic for them. Provider
 //! (non-Claude) stats paths are not cached: their session paths are virtual
 //! (`opencode://` …) and carry no `(size, mtime)` identity.
+//!
+//! ## Rate periods
+//!
+//! Each model bucket of a [`DayBucket`] is also keyed by the price table's
+//! rate period (`ModelContextStats::rates_until`), cut from the row's own UTC
+//! timestamp at the table's `earlierRates` boundaries. The table is embedded
+//! at compile time and this cache lives in memory only, so an entry can never
+//! outlive the boundaries it was built with. A cache that is ever persisted
+//! must carry a hash of the table in its key.
 
 use super::{
     capture_session_title, dedup_usage_key, extract_token_usage,
@@ -390,27 +399,12 @@ impl DayBucket {
         }
     }
 
-    fn record_model_usage(
-        &mut self,
-        model_name: &str,
-        totals: (u64, u64, u64, u64, u64, u64),
-        service_tier: Option<&str>,
-        cache_creation_tokens_1h: u64,
-        context_tokens: u64,
-        cost_usd: Option<f64>,
-    ) {
+    fn record_model_usage(&mut self, update: super::ModelUsageUpdate<'_>) {
         super::accumulate_model_usage(
             &mut self.model_usage,
             &mut self.model_context_usage,
             &mut self.model_costs,
-            super::ModelUsageUpdate {
-                model_name,
-                service_tier,
-                totals,
-                cache_creation_tokens_1h,
-                context_tokens,
-                source_cost: cost_usd,
-            },
+            update,
         );
     }
 }
@@ -531,14 +525,15 @@ pub(super) fn build_global_file_aggregate(
             || totals.5 > 0
             || deduped_source_cost.is_some()
         {
-            bucket.record_model_usage(
+            bucket.record_model_usage(super::ModelUsageUpdate {
                 model_name,
+                service_tier: usage.service_tier.as_deref(),
                 totals,
-                usage.service_tier.as_deref(),
-                growth.cache_creation_tokens_1h,
-                usage_context_tokens(&usage),
-                deduped_source_cost,
-            );
+                cache_creation_tokens_1h: growth.cache_creation_tokens_1h,
+                context_tokens: usage_context_tokens(&usage),
+                source_cost: deduped_source_cost,
+                timestamp: parsed_ts,
+            });
         }
         track_tool_usage_from_global_entry(&entry, &mut bucket.tool_usage);
         track_skill_and_subagent_usage_from_global_entry(
@@ -639,14 +634,15 @@ pub(super) fn build_message_file_aggregate(
         );
         let model_name = message.model.as_deref().unwrap_or(UNKNOWN_MODEL_NAME);
         if message.model.is_some() || totals.5 > 0 || deduped_source_cost.is_some() {
-            bucket.record_model_usage(
+            bucket.record_model_usage(super::ModelUsageUpdate {
                 model_name,
+                service_tier: usage.service_tier.as_deref(),
                 totals,
-                usage.service_tier.as_deref(),
-                growth.cache_creation_tokens_1h,
-                usage_context_tokens(&usage),
-                deduped_source_cost,
-            );
+                cache_creation_tokens_1h: growth.cache_creation_tokens_1h,
+                context_tokens: usage_context_tokens(&usage),
+                source_cost: deduped_source_cost,
+                timestamp: parsed_ts,
+            });
         }
         track_tool_usage(&message, &mut bucket.tool_usage);
         track_skill_and_subagent_usage(
@@ -1239,15 +1235,18 @@ mod tests {
         assert_eq!(a.provider, b.provider, "provider");
     }
 
-    /// Every context bucket: (model key, tier) -> (total, input, output,
-    /// cache write, its 5-minute and 1-hour shares, cache read, reasoning).
-    fn context_buckets(usage: &ModelContextUsageMap) -> BTreeMap<(String, u64), [u64; 8]> {
+    /// (model key, `rates_until`, tier)
+    type BucketKey = (String, Option<String>, u64);
+
+    /// Every context bucket -> (total, input, output, cache write, its
+    /// 5-minute and 1-hour shares, cache read, reasoning).
+    fn context_buckets(usage: &ModelContextUsageMap) -> BTreeMap<BucketKey, [u64; 8]> {
         usage
             .iter()
             .flat_map(|(model, buckets)| {
                 buckets.values().map(move |b| {
                     (
-                        (model.clone(), b.min_context_tokens),
+                        (model.clone(), b.rates_until.clone(), b.min_context_tokens),
                         [
                             b.token_count,
                             b.input_tokens,
@@ -1483,6 +1482,61 @@ mod tests {
         }
     }
 
+    fn gemini_line(uuid: &str, ts: &str, input: u64) -> String {
+        let ts_field = if ts.is_empty() {
+            String::new()
+        } else {
+            format!(r#""timestamp":"{ts}","#)
+        };
+        format!(
+            r#"{{"uuid":"{uuid}","sessionId":"s1",{ts_field}"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ok"}}],"id":"m-{uuid}","model":"gemini-2.5-pro","usage":{{"input_tokens":{input},"output_tokens":1}}}}}}"#
+        )
+    }
+
+    #[test]
+    /// The cold global scan and the cached composition bucket a model's rows
+    /// by the table's rate period of their UTC day (`gemini-2.5-pro`: periods
+    /// until 2026-11-30 and 2026-12-31); an undated row has no period.
+    fn test_global_scan_and_composition_bucket_rows_by_rate_period() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let project_dir = temp_dir.path().join("demo-project");
+        fs::create_dir_all(&project_dir).expect("project dir");
+        let file = project_dir.join("session-gemini.jsonl");
+        write_session(
+            &file,
+            &[
+                gemini_line("g1", "2026-11-30T23:59:59Z", 100),
+                // Still 2026-11-30 in UTC.
+                gemini_line("g2", "2026-12-01T08:59:59+09:00", 50),
+                gemini_line("g3", "2026-12-01T00:00:00Z", 200),
+                gemini_line("g4", "2027-01-01T00:00:00Z", 300),
+                gemini_line("g5", "", 400),
+            ],
+        );
+        let model = "gemini-2.5-pro".to_string();
+        let first = Some("2026-11-30".to_string());
+        let second = Some("2026-12-31".to_string());
+        let expected: BTreeMap<BucketKey, [u64; 8]> = [
+            ((model.clone(), None, 0), [702, 700, 2, 0, 0, 0, 0, 0]),
+            ((model.clone(), first, 0), [152, 150, 2, 0, 0, 0, 0, 0]),
+            ((model, second, 0), [201, 200, 1, 0, 0, 0, 0, 0]),
+        ]
+        .into_iter()
+        .collect();
+
+        let name = claude_session_project_name(&file);
+        let mode = StatsMode::BillingTotal;
+        let scanned = scan_session_file_for_global_stats(&file, &name, mode, None, None)
+            .expect("scan produces stats");
+        assert_eq!(context_buckets(&scanned.model_context_usage), expected);
+
+        let aggregate = build_global_file_aggregate(&file, mode).expect("aggregate builds");
+        let Composed::Ready(composed) = compose_global(&aggregate, name, None, None) else {
+            panic!("unfiltered composition must be ready");
+        };
+        assert_global_stats_eq(&composed, &scanned);
+    }
+
     /// Haiku 5.5 row (long-context above 100,000 prompt tokens) whose usage
     /// object is given verbatim.
     fn haiku_line(uuid: &str, mid: &str, ts: &str, usage: &str, extra: &str) -> String {
@@ -1527,11 +1581,14 @@ mod tests {
             ],
         );
         let fast = "claude-haiku-5-5\u{1f}fast".to_string();
-        let expected: BTreeMap<(String, u64), [u64; 8]> = [
-            ((fast.clone(), 0), [27, 20, 7, 0, 0, 0, 0, 0]),
-            ((fast, 100_001), [100_250, 10, 40, 200, 50, 150, 100_000, 0]),
+        let expected: BTreeMap<BucketKey, [u64; 8]> = [
+            ((fast.clone(), None, 0), [27, 20, 7, 0, 0, 0, 0, 0]),
             (
-                ("claude-haiku-5-5".to_string(), 100_001),
+                (fast, None, 100_001),
+                [100_250, 10, 40, 200, 50, 150, 100_000, 0],
+            ),
+            (
+                ("claude-haiku-5-5".to_string(), None, 100_001),
                 [100_006, 100_001, 5, 0, 0, 0, 0, 0],
             ),
         ]

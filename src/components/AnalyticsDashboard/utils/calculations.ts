@@ -36,6 +36,17 @@ export const formatNumber = (num: number): string => {
  * threshold. `cacheWrite` is the 5-minute/default write rate;
  * `cacheWriteOneHour` is optional because not every provider publishes a
  * separate one-hour cache rate.
+ *
+ * Providers also change list prices on a fixed date (a promotion ends, a
+ * deprecated model is routed to another). An entry's own rates are the
+ * current (latest known) ones; `earlierRates` lists the rate sets that applied
+ * before, each up to and including its `until` date, ascending. A period is a
+ * full `ModelPricing` that replaces the entry's rates whole, context and
+ * service tiers included. A request falls in a period by its **UTC** calendar
+ * day: the backend decides it for the statistics and sends it as the bucket's
+ * `rates_until` (`ratesUntil` here), and `ratePeriodUntil` decides it for a
+ * single message. No `ratesUntil`, or one the entry does not list, is the
+ * entry's own rates.
  */
 export interface ModelPricing {
   input: number;
@@ -46,6 +57,11 @@ export interface ModelPricing {
   cacheWriteOneHour?: number | null;
   contextTiers?: ModelPricing[];
   serviceTiers?: Record<string, ModelPricing>;
+}
+
+/** One `earlierRates` period: the rates up to and including `until` (UTC, `YYYY-MM-DD`). */
+export interface EarlierModelPricing extends ModelPricing {
+  until: string;
 }
 
 interface ModelPricingEntry extends ModelPricing {
@@ -64,6 +80,8 @@ interface ModelPricingEntry extends ModelPricing {
    */
   routedTo?: string;
   note?: string;
+  /** Rate sets before the entry's own rates, ascending by `until`. */
+  earlierRates?: EarlierModelPricing[];
 }
 
 interface ModelPricingTable {
@@ -80,6 +98,11 @@ export interface ModelPriceOptions {
   cacheWriteTtl?: CacheWriteTtl;
   /** Provider billing tier, e.g. OpenAI's `standard` or `fast`. */
   serviceTier?: string;
+  /**
+   * `until` of the `earlierRates` period the request falls in (the bucket's
+   * `rates_until`); absent is the model's own, latest rates.
+   */
+  ratesUntil?: string;
   /** Providers such as Gemini and OpenCode may expose reasoning separately from output. */
   reasoningTokens?: number;
 }
@@ -138,11 +161,41 @@ const matchesModelKey = (normalizedModelName: string, key: string): boolean => {
     modelSegment.startsWith(`${key}:`);
 };
 
+/** The timestamps the backend reads (`parse_timestamp_utc`): RFC 3339 with an offset. */
+const RFC3339_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
+
+/**
+ * The `until` of the `earlierRates` period a request of `modelName` made at
+ * `timestamp` is priced in (`ModelPriceOptions.ratesUntil`), or undefined for
+ * the model's own, latest rates: no such period, or no readable timestamp.
+ *
+ * Mirrors `rate_period_until` in `src-tauri/src/commands/stats/rate_periods.rs`,
+ * which picks the period of the statistics' buckets, so that one message and
+ * the totals it is part of use the same rates. Both sides are tested against
+ * `src/test/fixtures/ratePeriods.json`.
+ */
+export const ratePeriodUntil = (
+  modelName: string,
+  timestamp: string | undefined,
+): string | undefined => {
+  if (!timestamp || !RFC3339_TIMESTAMP.test(timestamp)) return undefined;
+  const normalizedModelName = normalizeModelName(modelName);
+  // The longest matching key owns the model, with periods or without.
+  const periods = SORTED_MODEL_PRICING_ENTRIES
+    .find(([key]) => matchesModelKey(normalizedModelName, key))?.[1].earlierRates;
+  if (!periods) return undefined;
+  const time = Date.parse(timestamp.toUpperCase().replace(" ", "T"));
+  if (Number.isNaN(time)) return undefined;
+  const day = new Date(time).toISOString().slice(0, 10);
+  return periods.find((period) => day <= period.until)?.until;
+};
+
 const findModelPricing = (
   modelName: string,
   providerId?: string,
   contextTokens = 0,
   serviceTier?: string,
+  ratesUntil?: string,
 ): ModelPricing | null => {
   // A provider id is part of the billing identity. These products can route
   // the same model through a subscription, proxy, or markup that cannot be
@@ -163,7 +216,11 @@ const findModelPricing = (
   const normalizedServiceTier = rawServiceTier === "priority" ? "fast" : rawServiceTier;
   const candidates = SORTED_MODEL_PRICING_ENTRIES
     .filter(([key]) => matchesModelKey(normalizedModelName, key))
-    .flatMap(([key, basePricing]) => {
+    .flatMap(([key, entry]) => {
+      const basePricing: ModelPricing =
+        (ratesUntil === undefined
+          ? undefined
+          : entry.earlierRates?.find((period) => period.until === ratesUntil)) ?? entry;
       const pricing = normalizedServiceTier
         ? basePricing.serviceTiers?.[normalizedServiceTier] ?? basePricing
         : basePricing;
@@ -253,6 +310,7 @@ export const calculateModelPrice = (
     options.providerId,
     options.contextTokens ?? 0,
     options.serviceTier,
+    options.ratesUntil,
   );
 
   if (!modelPricing) return null;

@@ -9,6 +9,7 @@ import {
   formatNumber,
   getModelLifecycle,
   hasExplicitModelPricing,
+  ratePeriodUntil,
   type ModelLifecycle,
 } from "./calculations";
 import type { ModelContextStats } from "../../../types";
@@ -52,6 +53,13 @@ export interface GlobalCostSummary {
   estimatedModels: number;
 }
 
+/**
+ * Price a model's usage bucket by bucket. Each bucket is priced at the rate
+ * period its `rates_until` names (see `ModelPricing`), so a request is billed
+ * at the rate in effect on its day. `pricedAt` prices every bucket at the
+ * rates in effect at that time instead: a replacement model is billed today,
+ * whenever the usage was made.
+ */
 const calculateContextBreakdownPrice = (
   modelName: string,
   usage: Pick<
@@ -65,8 +73,10 @@ const calculateContextBreakdownPrice = (
     | "provider_id"
     | "service_tier"
   >,
+  pricedAt?: Date,
 ): number | null => {
   const breakdown = usage.context_breakdown;
+  const fixedRatesUntil = pricedAt && ratePeriodUntil(modelName, pricedAt.toISOString());
   if (!breakdown || breakdown.length === 0) {
     return calculateModelPrice(
       modelName,
@@ -81,6 +91,7 @@ const calculateContextBreakdownPrice = (
         // default tier rather than incorrectly treating aggregate tokens as a
         // single long-context request.
         contextTokens: 0,
+        ratesUntil: fixedRatesUntil,
         reasoningTokens: usage.reasoning_tokens,
       },
     );
@@ -95,6 +106,7 @@ const calculateContextBreakdownPrice = (
       providerId: usage.provider_id,
       serviceTier: usage.service_tier,
       contextTokens: bucket.min_context_tokens,
+      ratesUntil: pricedAt ? fixedRatesUntil : bucket.rates_until,
       reasoningTokens: bucket.reasoning_tokens,
     };
     const basePrice = calculateModelPrice(
@@ -279,7 +291,9 @@ export const calculateRetirementImpact = (
     const lifecycle = getModelLifecycle(model.model_name, today);
     if (!lifecycle || lifecycle.status === "active" || !lifecycle.replacedBy) continue;
     const currentCost = calculateContextBreakdownPrice(model.model_name, model);
-    const replacementCost = calculateContextBreakdownPrice(lifecycle.replacedBy, model);
+    // The replacement is priced at the rates in effect today, not when the
+    // usage was made on the retiring model, nor at an announced later rate.
+    const replacementCost = calculateContextBreakdownPrice(lifecycle.replacedBy, model, today);
     if (currentCost == null || replacementCost == null) continue;
     rows.push({
       modelName: model.model_name,

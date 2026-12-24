@@ -180,6 +180,7 @@ export const MessageGutter: React.FC<MessageGutterRenderProps> = ({
       usage: assistant.usage,
       costUSD: assistant.costUSD,
       provider: assistant.provider,
+      timestamp: assistant.timestamp,
       partialUsage: isListPriceEstimateProvider(assistant.provider) && hasToolCall,
     })
     : null;

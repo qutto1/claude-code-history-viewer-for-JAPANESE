@@ -18,6 +18,7 @@
 import {
   calculateModelPrice,
   hasExplicitModelPricing,
+  ratePeriodUntil,
 } from "@/components/AnalyticsDashboard/utils/calculations";
 import pricingTable from "@/data/model-pricing.json";
 import type { ProviderId } from "@/types/core/session";
@@ -43,6 +44,11 @@ export interface MessageCostInput {
   usage?: MessageUsageLike;
   costUSD?: number | null;
   provider?: ProviderId;
+  /**
+   * When the message was sent. Its UTC day picks the rates in effect then;
+   * without it the model's latest rates apply.
+   */
+  timestamp?: string;
   /**
    * The usage covers only part of the turn. Copilot records the tokens of the
    * last model call only, so a turn that called tools (one model call per
@@ -175,6 +181,7 @@ export const calculateMessageCost = ({
   usage,
   costUSD,
   provider,
+  timestamp,
   partialUsage = false,
 }: MessageCostInput): MessageCost | null => {
   const split = splitCacheCreation(usage);
@@ -215,7 +222,7 @@ export const calculateMessageCost = ({
     return null;
   }
 
-  const priced = priceWithPricingTable(pricedModel, usage, split, pricingProviderId);
+  const priced = priceWithPricingTable(pricedModel, usage, split, pricingProviderId, timestamp);
   if (priced == null) {
     return null;
   }
@@ -231,11 +238,13 @@ const priceWithPricingTable = (
   usage: MessageUsageLike,
   split: CacheCreationSplit,
   pricingProviderId: ProviderId | undefined,
+  timestamp: string | undefined,
 ): Omit<MessageCost, "isListPriceEstimate" | "isLowerBound"> | null => {
   const options = {
     providerId: pricingProviderId,
     serviceTier: usage.service_tier,
     contextTokens: split.contextTokens,
+    ratesUntil: ratePeriodUntil(model, timestamp),
     reasoningTokens: usage.reasoning_tokens,
   };
 
