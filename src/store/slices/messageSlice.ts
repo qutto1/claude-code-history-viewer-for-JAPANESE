@@ -19,7 +19,11 @@ import type {
 import { AppErrorType } from "../../types";
 import type { StateCreator } from "zustand";
 import { clearSearchIndex } from "../../utils/searchIndex";
-import { notifyRefreshFailed } from "../../utils/refreshFailure";
+import {
+  isSessionFileMissing,
+  notifyRefreshFailed,
+  notifySessionFileMissing,
+} from "../../utils/refreshFailure";
 import type { FullAppStore } from "./types";
 import {
   fetchSessionTokenStats,
@@ -613,6 +617,17 @@ export const createMessageSlice: StateCreator<
         notifyRefreshFailed(error);
       } else if (shouldTreatAsSubagent) {
         toast.error(`Failed to load subagent messages: ${message}`);
+      } else if (isSessionFileMissing(error)) {
+        // Its row was stale: drop it. Messages already on screen stay.
+        notifySessionFileMissing();
+        get().removeSessionFile(session.file_path);
+        if (get().messages.length === 0) {
+          get().setSelectedSession(null);
+          writeWebUIDeepLink(
+            { sessionId: null, messageId: null },
+            options?.history === "none" ? "none" : "replace",
+          );
+        }
       } else {
         get().setError({ type: AppErrorType.UNKNOWN, message });
       }

@@ -261,6 +261,7 @@ export interface AppStoreActions {
   loadMoreSessions: () => Promise<void>;
   ensureProjectSessionsLoaded: (project: ClaudeProject) => Promise<void>;
   loadMoreSessionsForProject: (project: ClaudeProject) => Promise<void>;
+  removeSessionFile: (filePath: string) => void;
   clearProjectSelection: (
     options?: import("@/utils/webuiDeepLink").WebUINavigationOptions,
   ) => void;
@@ -428,7 +429,11 @@ export interface AppStoreActions {
   cancelPendingWatcherRefreshes: () => void;
   markProjectUpdated: (projectPath: string) => void;
   triggerProjectRefresh: (projectPath: string) => Promise<void>;
-  triggerSessionRefresh: (projectPath: string, sessionPath: string) => Promise<void>;
+  triggerSessionRefresh: (
+    projectPath: string,
+    sessionPath: string,
+    removed?: boolean
+  ) => Promise<void>;
   setActiveSessionNearBottom: (nearBottom: boolean) => void;
 
   // Navigator actions

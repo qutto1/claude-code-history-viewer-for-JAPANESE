@@ -29,6 +29,7 @@
   "error.reportError": "回報錯誤",
   "error.restartApp": "重新啟動應用程式",
   "error.savePresetFailed": "儲存預設失敗: {{detail}}",
+  "error.sessionFileMissing": "此工作階段的檔案已不存在，已從清單中移除。",
   "error.toolExecutionError": "工具執行錯誤",
   "error.troubleshooting": "故障排除方法",
   "error.troubleshootingSteps.reportPersistent": "如果問題持續存在，請複製錯誤資訊並回報給開發者",

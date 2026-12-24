@@ -305,6 +305,95 @@ describe("a watcher reload keeps the rows loaded with 'load more'", () => {
     expect(ids(store.getState().sessions)).toEqual(ids(disk));
   });
 
+  it("drops a reported deletion below the first page and skips no row after it", async () => {
+    const store = await extendedList();
+    const gone = disk.find((session) => session.session_id === "s400")!;
+    disk = disk.filter((session) => session !== gone);
+
+    void store.getState().triggerSessionRefresh(PROJECT.path, gone.file_path, true);
+    // At once: the row would open a file that is gone.
+    expect(ids(store.getState().sessions)).not.toContain("s400");
+    expect(ids(store.getState().sessionsByProject[PROJECT.path]!.sessions)).not.toContain("s400");
+    expect(store.getState().sessionsTotal).toBe(899);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(ids(store.getState().sessions)).toEqual(ids(disk.slice(0, 749)));
+    expect(store.getState().sessionsTotal).toBe(899);
+    await store.getState().loadMoreSessions();
+    expect(ids(store.getState().sessions)).toEqual(ids(disk));
+  });
+
+  it("keeps the open session on screen when its file is reported deleted", async () => {
+    const store = await extendedList();
+    const open = disk.find((session) => session.session_id === "s400")!;
+    store.setState({ selectedSession: open });
+    disk = disk.filter((session) => session !== open);
+    void store.getState().triggerSessionRefresh(PROJECT.path, open.file_path, true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(ids(store.getState().sessions)).not.toContain("s400");
+    expect(store.getState().selectedSession).toBe(open);
+  });
+
+  it("drops a reported deletion from a project that is only expanded", async () => {
+    const store = await extendedList();
+    const other = { ...PROJECT, path: "/other" };
+    await store.getState().ensureProjectSessionsLoaded(other);
+    void store.getState().triggerSessionRefresh("codex://watch", disk[3]!.file_path, true);
+    const entry = store.getState().sessionsByProject["/other"]!;
+    expect(entry.sessions).toHaveLength(249);
+    expect(entry).toMatchObject({ total: 899, offset: 249 });
+  });
+
+  /** Files without messages: the backend's offset counts them, its total does not. */
+  describe("with files the list leaves out", () => {
+    let hidden: Set<string>;
+    beforeEach(() => {
+      hidden = new Set(["s700", "s600"]);
+      mockedApi.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+        if (command !== "load_provider_sessions_page") return null;
+        const shown = (session: ClaudeSession) => !hidden.has(session.session_id);
+        const sessions: ClaudeSession[] = [];
+        let next = args?.offset as number;
+        while (next < disk.length && sessions.length < (args?.limit as number)) {
+          const session = disk[next++]!;
+          if (shown(session)) sessions.push(session);
+        }
+        return {
+          sessions,
+          total: disk.filter(shown).length,
+          nextOffset: next,
+          hasMore: disk.slice(next).some(shown),
+        };
+      });
+    });
+    const expectEveryRowAfterLoadMore = async (store: ReturnType<typeof createStore>) => {
+      await store.getState().loadMoreSessions();
+      expect(new Set(ids(store.getState().sessions))).toEqual(
+        new Set(ids(disk.filter((session) => !hidden.has(session.session_id))))
+      );
+    };
+
+    it("skips no row after such a file gets its first message", async () => {
+      const store = await extendedList();
+      const started = disk.find((session) => session.session_id === "s700")!;
+      hidden.delete("s700");
+      disk = [
+        { ...started, last_message_time: at(1000) },
+        ...disk.filter((session) => session !== started),
+      ];
+      await write(store);
+      await expectEveryRowAfterLoadMore(store);
+    });
+
+    it("skips no row after such a file is deleted", async () => {
+      const store = await extendedList();
+      disk = disk.filter((session) => session.session_id !== "s700");
+      void store.getState().triggerSessionRefresh(PROJECT.path, `${PROJECT.path}/s700.jsonl`, true);
+      await vi.advanceTimersByTimeAsync(5000);
+      await expectEveryRowAfterLoadMore(store);
+    });
+  });
+
   it("still replaces the list for a filter change it overtakes", async () => {
     const store = await extendedList();
     disk = disk.filter((_, index) => index % 2 === 0);

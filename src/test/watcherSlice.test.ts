@@ -440,6 +440,34 @@ describe("watcherSlice wildcard events", () => {
     ]);
   });
 
+  // Copilot CLI keeps sub-agent runs in the session's own events.jsonl; the
+  // open run is `<events.jsonl>#agent=<id>`, the event names the file.
+  it("refreshes an open Copilot sub-agent when its events.jsonl changes", async () => {
+    const events = "/home/me/.copilot/session-state/s1/events.jsonl";
+    const run = { ...selectedSession, file_path: `${events}#agent=agent-7` };
+    const store = createTestStore();
+    store.setState({
+      selectedSession: run,
+      selectedProject: { path: "copilot-cli:///repo" },
+    });
+
+    void store.getState().triggerSessionRefresh("copilot-cli://watch", "/other/events.jsonl");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(store.getState().selectSession).not.toHaveBeenCalled();
+
+    void store.getState().triggerSessionRefresh("copilot-cli://watch", events);
+    await vi.advanceTimersByTimeAsync(2000);
+    await flushMicrotasks();
+
+    expect(store.getState().selectSession).toHaveBeenCalledWith(run, {
+      reloadReason: "watcher",
+    });
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledWith(
+      { path: "copilot-cli:///repo" },
+      { background: true }
+    );
+  });
+
   it("ignores a wildcard from another provider", async () => {
     const store = createTestStore();
     store.setState({

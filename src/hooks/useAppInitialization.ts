@@ -35,8 +35,8 @@ export function useAppInitialization(deps: {
   const triggerSessionRefresh = useAppStore((s) => s.triggerSessionRefresh);
 
   const handleSessionChanged = useCallback(
-    (event: { projectPath: string; sessionPath: string }) => {
-      triggerSessionRefresh(event.projectPath, event.sessionPath);
+    (event: { projectPath: string; sessionPath: string; removed?: boolean }) => {
+      triggerSessionRefresh(event.projectPath, event.sessionPath, event.removed);
     },
     [triggerSessionRefresh]
   );

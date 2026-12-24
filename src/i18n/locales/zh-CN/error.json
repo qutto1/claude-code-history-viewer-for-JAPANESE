@@ -29,6 +29,7 @@
   "error.reportError": "报告错误",
   "error.restartApp": "重启应用",
   "error.savePresetFailed": "保存预设失败: {{detail}}",
+  "error.sessionFileMissing": "此会话的文件已不存在，已从列表中移除。",
   "error.toolExecutionError": "工具执行错误",
   "error.troubleshooting": "故障排除方法",
   "error.troubleshootingSteps.reportPersistent": "如果问题持续存在，请复制错误信息并报告给开发者",

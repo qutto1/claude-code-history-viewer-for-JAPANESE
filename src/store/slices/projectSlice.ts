@@ -100,6 +100,8 @@ export interface ProjectSliceActions {
   ensureProjectSessionsLoaded: (project: ClaudeProject) => Promise<void>;
   /** Append the next page for a project expanded in the tree. */
   loadMoreSessionsForProject: (project: ClaudeProject) => Promise<void>;
+  /** Take a session file that no longer exists out of every loaded list. */
+  removeSessionFile: (filePath: string) => void;
   clearProjectSelection: (options?: WebUINavigationOptions) => void;
   setClaudePath: (path: string) => Promise<void>;
   setError: (error: AppError | null) => void;
@@ -179,6 +181,32 @@ const rowsBelowReloadedPage = (
   return loaded.filter(
     (session, index) => index > lastUnmoved && !onPage.has(session.session_id)
   );
+};
+
+/**
+ * A loaded list after `filePath` was deleted, or null when that changes nothing.
+ *
+ * The offset counts files, also those the list leaves out (no messages,
+ * sub-agents), so it moves back for any file of the project. If the file was
+ * beyond the loaded rows, the next "load more" overlaps by one and dedupes.
+ */
+const withoutSessionFile = (
+  list: Pick<ProjectSessions, "sessions" | "total" | "offset">,
+  projectPath: string | undefined,
+  filePath: string
+): Pick<ProjectSessions, "sessions" | "total" | "offset"> | null => {
+  const sessions = list.sessions.filter((session) => session.file_path !== filePath);
+  const removed = list.sessions.length - sessions.length;
+  const isProjectFile =
+    projectPath !== undefined &&
+    filePath.startsWith(projectPath) &&
+    /^[\\/]/.test(filePath.slice(projectPath.length));
+  if (removed === 0 && !isProjectFile) return null;
+  return {
+    sessions: removed === 0 ? list.sessions : sessions,
+    total: Math.max(0, list.total - removed),
+    offset: Math.max(0, list.offset - Math.max(removed, 1)),
+  };
 };
 
 /**
@@ -850,13 +878,15 @@ export const createProjectSlice: StateCreator<
             session.file_path === refreshed?.file_path ? refreshed : session
           )
         : [];
-      // Sessions added since move the rest down by as many. When sessions also
-      // disappeared this falls short, and the next "load more" overlaps (it
-      // dedupes) instead of skipping rows.
+      // Never move the offset forward: it counts files, the total only listed
+      // sessions, so a larger total can be a file that was already counted and
+      // got its first message. After sessions were added the next "load more"
+      // overlaps (it dedupes) instead of skipping rows.
       const nextOffset = keepsLoadedRows
         ? Math.max(
             page.nextOffset,
-            loaded.sessionsOffset + page.total - loaded.sessionsTotal
+            loaded.sessionsOffset +
+              Math.min(0, page.total - loaded.sessionsTotal)
           )
         : page.nextOffset;
       const hasMore = keepsLoadedRows ? loaded.hasMoreSessions : page.hasMore;
@@ -999,13 +1029,16 @@ export const createProjectSlice: StateCreator<
       set((state) => {
         const current = state.sessionsByProject[project.path] ?? entry;
         const merged = dedupeSessionsById([...current.sessions, ...page.sessions]);
+        // Files deleted while the page was on its way moved the list back.
+        const offset =
+          page.nextOffset - Math.max(0, entry.offset - current.offset);
         const next = {
           sessionsByProject: {
             ...state.sessionsByProject,
             [project.path]: {
               sessions: merged,
               total: page.total,
-              offset: page.nextOffset,
+              offset,
               hasMore: page.hasMore,
               isLoading: false,
               isLoadingMore: false,
@@ -1019,7 +1052,7 @@ export const createProjectSlice: StateCreator<
               ...next,
               sessions: merged,
               sessionsTotal: page.total,
-              sessionsOffset: page.nextOffset,
+              sessionsOffset: offset,
               hasMoreSessions: page.hasMore,
             }
           : next;
@@ -1098,6 +1131,38 @@ export const createProjectSlice: StateCreator<
       }
     }
   },
+
+  removeSessionFile: (filePath) =>
+    set((state) => {
+      const flat = withoutSessionFile(
+        {
+          sessions: state.sessions,
+          total: state.sessionsTotal,
+          offset: state.sessionsOffset,
+        },
+        state.selectedProject?.path,
+        filePath
+      );
+      const changed = Object.entries(state.sessionsByProject).flatMap(
+        ([projectPath, entry]) => {
+          const next = withoutSessionFile(entry, projectPath, filePath);
+          return next ? [[projectPath, { ...entry, ...next }] as const] : [];
+        }
+      );
+      return {
+        ...(flat && {
+          sessions: flat.sessions,
+          sessionsTotal: flat.total,
+          sessionsOffset: flat.offset,
+        }),
+        ...(changed.length > 0 && {
+          sessionsByProject: {
+            ...state.sessionsByProject,
+            ...Object.fromEntries(changed),
+          },
+        }),
+      };
+    }),
 
   clearProjectSelection: (options) => {
     nextRequestId("selectProject");

@@ -608,8 +608,49 @@ fn paginate_messages_chat_style(
 ///   `tool_result` renderers — a boundary-only artifact.
 /// - Other providers materialize the full session server-side (as they always
 ///   have), merge, then slice — bounding the IPC payload and frontend memory.
+///
+/// A session whose file is gone fails with "Session file not found: …" for
+/// every provider; the viewer then drops its row (`refreshFailure.ts`).
 #[tauri::command]
 pub async fn load_provider_messages_paginated(
+    provider: String,
+    session_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    exclude_sidechain: Option<bool>,
+) -> Result<MessagePage, String> {
+    load_message_page(
+        provider,
+        session_path.clone(),
+        offset,
+        limit,
+        exclude_sidechain,
+    )
+    .await
+    .map_err(|error| {
+        if is_session_file_gone(&session_path) {
+            format!("Session file not found: {session_path}")
+        } else {
+            error
+        }
+    })
+}
+
+/// Whether `session_path` is a file path that names nothing. A provider id
+/// (`scheme://…`) is not one, and a `#…` suffix names a part of the file.
+fn is_session_file_gone(session_path: &str) -> bool {
+    let is_gone = |path: &str| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    std::path::Path::new(session_path).is_absolute()
+        && is_gone(session_path)
+        && session_path
+            .rsplit_once('#')
+            .map_or(true, |(file, _)| is_gone(file))
+}
+
+async fn load_message_page(
     provider: String,
     session_path: String,
     offset: Option<usize>,
@@ -1544,6 +1585,33 @@ mod tests {
         .await;
 
         assert!(result.unwrap_err().contains("not supported"));
+    }
+
+    #[tokio::test]
+    async fn opening_a_session_whose_file_is_gone_says_so() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let open = |provider: &str, path: String| {
+            load_provider_messages_paginated(provider.to_string(), path, None, None, None)
+        };
+        let gone = temp.path().join("gone.jsonl").to_string_lossy().to_string();
+        for provider in ["claude", "vibe"] {
+            assert_eq!(
+                open(provider, gone.clone()).await.err(),
+                Some(format!("Session file not found: {gone}")),
+                "{provider}"
+            );
+        }
+
+        // Another failure keeps its own message, as does a provider id.
+        let folder = temp.path().to_string_lossy().to_string();
+        for path in [
+            folder.clone(),
+            format!("{folder}#agent=a"),
+            "kilo://p/s".into(),
+        ] {
+            let error = open("claude", path.clone()).await.err().unwrap();
+            assert!(!error.starts_with("Session file not found"), "{path}");
+        }
     }
 
     #[test]

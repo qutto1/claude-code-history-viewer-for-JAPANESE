@@ -17,6 +17,9 @@ pub struct FileWatchEvent {
     pub project_path: String,
     pub session_path: String,
     pub event_type: String,
+    /// The session's file no longer exists: the list drops its row.
+    #[serde(default)]
+    pub removed: bool,
 }
 
 /// LRU cache for `OpenCode` session-to-project mappings, capped at 10,000 entries.
@@ -561,10 +564,17 @@ fn file_watch_event_since(
         DebouncedEventKind::Any | DebouncedEventKind::AnyContinuous | _ => "session-file-changed",
     };
 
+    // Only where the file is the session. For a session that is a folder or a
+    // database entry, a deleted file does not mean the session is gone.
+    let removed = Path::new(&session_path) == path
+        && std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+
     Some(FileWatchEvent {
         project_path,
         session_path,
         event_type: event_type.to_string(),
+        removed,
     })
 }
 
@@ -1589,6 +1599,34 @@ mod tests {
             kind: DebouncedEventKind::Any,
         };
         assert!(to_file_watch_event(&repeated).is_none());
+    }
+
+    #[test]
+    fn a_deleted_session_file_is_reported_as_removed() {
+        let temp = TempDir::new().unwrap();
+        std::env::set_var("CCHV_TEST_HOME", temp.path());
+        let project = temp.path().join(".claude/projects/my-project");
+        std::fs::create_dir_all(&project).unwrap();
+        let session = project.join("gone.jsonl");
+        std::fs::write(&session, "{}\n").unwrap();
+        let report = |path: &Path| {
+            to_file_watch_event(&DebouncedEvent {
+                path: path.to_path_buf(),
+                kind: DebouncedEventKind::Any,
+            })
+            .unwrap()
+        };
+
+        assert!(!report(&session).removed);
+        std::fs::remove_file(&session).unwrap();
+        let removed = report(&session);
+        assert!(removed.removed);
+        assert_eq!(removed.session_path, session.to_string_lossy());
+        assert_eq!(serde_json::to_value(&removed).unwrap()["removed"], true);
+
+        // A store's files name no single session.
+        let store = temp.path().join(".local/share/opencode/opencode.db-wal");
+        assert!(!report(&store).removed);
     }
 
     #[test]

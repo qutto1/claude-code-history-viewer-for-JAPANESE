@@ -605,3 +605,46 @@ describe("a failed watcher reload", () => {
     expect(store.getState().setError).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("opening a session whose file is gone", () => {
+  const setup = (error: unknown) => {
+    const store = createTestStore();
+    const removeSessionFile = vi.fn();
+    store.setState({ removeSessionFile } as never);
+    mockToastError.mockClear();
+    mockApi.mockReset();
+    mockApi.mockRejectedValue(error);
+    return { store, removeSessionFile };
+  };
+
+  it("is a notification that drops the row, not the error screen", async () => {
+    const session = makeSession();
+    for (const error of [
+      "Session file not found: /tmp/session.jsonl",
+      new Error("Session file not found: /tmp/session.jsonl"),
+    ]) {
+      const { store, removeSessionFile } = setup(error);
+      await store.getState().selectSession(session);
+
+      expect(store.getState().setError).not.toHaveBeenCalled();
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+      expect(removeSessionFile).toHaveBeenCalledWith(session.file_path);
+      expect(store.getState().selectedSession).toBeNull();
+      expect(store.getState().isLoadingMessages).toBe(false);
+      expect(window.location.search).not.toContain("session-1");
+    }
+  });
+
+  it("keeps the messages already on screen", async () => {
+    const { store, removeSessionFile } = setup("Session file not found: x");
+    const session = makeSession();
+    const messages = [makeMessage("m1")];
+    store.setState({ selectedSession: session, messages });
+    await store.getState().selectSession(session, { reloadReason: "filter" });
+
+    expect(store.getState().setError).not.toHaveBeenCalled();
+    expect(removeSessionFile).toHaveBeenCalledWith(session.file_path);
+    expect(store.getState().selectedSession).toEqual(session);
+    expect(store.getState().messages).toEqual(messages);
+  });
+});

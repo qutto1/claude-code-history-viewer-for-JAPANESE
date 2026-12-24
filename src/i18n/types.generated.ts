@@ -5,8 +5,8 @@
  * 직접 수정하지 마세요.
  *
  * 생성 명령: pnpm run generate:i18n-types
- * 생성 시간: 2026-12-24T21:41:31.443Z
- * 총 키 개수: 2049
+ * 생성 시간: 2026-12-24T22:21:28.788Z
+ * 총 키 개수: 2050
  * Namespace 수: 11
  */
 
@@ -1377,7 +1377,7 @@ export type ToolsKeys =
   | 'tools.webSearch';
 
 /**
- * error namespace의 번역 키 (39개)
+ * error namespace의 번역 키 (40개)
  * 파일: locales/{lang}/error.json
  */
 export type ErrorKeys =
@@ -1411,6 +1411,7 @@ export type ErrorKeys =
   | 'error.reportError'
   | 'error.restartApp'
   | 'error.savePresetFailed'
+  | 'error.sessionFileMissing'
   | 'error.toolExecutionError'
   | 'error.troubleshooting'
   | 'error.troubleshootingSteps.reportPersistent'
@@ -2734,6 +2735,7 @@ export type TranslationKey =
   | 'error.reportError'
   | 'error.restartApp'
   | 'error.savePresetFailed'
+  | 'error.sessionFileMissing'
   | 'error.toolExecutionError'
   | 'error.troubleshooting'
   | 'error.troubleshootingSteps.reportPersistent'

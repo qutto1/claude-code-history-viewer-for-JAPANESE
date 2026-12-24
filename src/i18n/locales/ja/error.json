@@ -29,6 +29,7 @@
   "error.reportError": "エラーを報告",
   "error.restartApp": "アプリを再起動",
   "error.savePresetFailed": "プリセットの保存に失敗: {{detail}}",
+  "error.sessionFileMissing": "このセッションのファイルはもうありません。一覧から外しました。",
   "error.toolExecutionError": "ツール実行エラー",
   "error.troubleshooting": "トラブルシューティング",
   "error.troubleshootingSteps.reportPersistent": "問題が継続する場合は、エラー情報をコピーして開発者に報告してください",

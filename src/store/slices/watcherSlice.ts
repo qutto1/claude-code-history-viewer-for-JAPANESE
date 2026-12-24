@@ -24,9 +24,11 @@ export interface WatcherSliceActions {
   cancelPendingWatcherRefreshes: () => void;
   markProjectUpdated: (projectPath: string) => void;
   triggerProjectRefresh: (projectPath: string) => Promise<void>;
+  /** `removed`: the change is that the session's file no longer exists. */
   triggerSessionRefresh: (
     projectPath: string,
-    sessionPath: string
+    sessionPath: string,
+    removed?: boolean
   ) => Promise<void>;
   setActiveSessionNearBottom: (nearBottom: boolean) => void;
 }
@@ -69,6 +71,18 @@ const resolveWildcard = (
   const prefix = pattern.slice(0, -1);
   return selected && selected.startsWith(prefix) ? selected : pattern;
 };
+
+/**
+ * An open Copilot sub-agent run is `<events.jsonl>#agent=<id>`
+ * (`copilot_cli.rs`), a part of the session file the event names.
+ */
+const resolveChangedSession = (
+  sessionPath: string,
+  selected: string | undefined
+): string =>
+  selected?.startsWith(`${sessionPath}#agent=`)
+    ? selected
+    : resolveWildcard(sessionPath, selected);
 
 // ============================================================================
 // Slice Creator
@@ -388,16 +402,23 @@ export const createWatcherSlice: StateCreator<
       }
     },
 
-    triggerSessionRefresh: async (projectPath, sessionPath) => {
+    triggerSessionRefresh: async (projectPath, sessionPath, removed) => {
+      // Not left to the list reload: that one reads only the first page.
+      if (removed) get().removeSessionFile(sessionPath);
+
       const { selectedProject, selectedSession } = get();
-      const changedSession = resolveWildcard(sessionPath, selectedSession?.file_path);
-      if (changedSession === selectedSession?.file_path) {
+      const changedSession = resolveChangedSession(
+        sessionPath,
+        selectedSession?.file_path
+      );
+      const isOpenSession = changedSession === selectedSession?.file_path;
+      if (isOpenSession) {
         lastSessionEventAt.set(changedSession, Date.now());
       }
       // The open session belongs to the selected project, whatever key the
       // event carries: Codex and Copilot CLI files do not tell their project.
       return scheduleSessionRefresh(
-        selectedProject && sessionPath === selectedSession?.file_path
+        selectedProject && isOpenSession
           ? selectedProject.path
           : resolveWildcard(projectPath, selectedProject?.path),
         changedSession

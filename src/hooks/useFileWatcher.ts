@@ -11,6 +11,8 @@ interface FileWatcherEvent {
   projectPath: string;
   sessionPath: string;
   eventType: string;
+  /** The session's file no longer exists. */
+  removed?: boolean;
 }
 
 /**
