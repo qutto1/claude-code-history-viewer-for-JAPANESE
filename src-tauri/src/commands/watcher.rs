@@ -1630,7 +1630,10 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn copilot_session_logs_are_reported() {
+        // The other providers' stores are asked first, under the home folder.
+        let _home = crate::test_utils::SandboxHome::new();
         // Under a folder named `projects`, which must not make it a Claude file.
         let session = Path::new("/projects/.copilot/session-state/s1");
         let log = session.join("events.jsonl");

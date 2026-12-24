@@ -1588,7 +1588,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn opening_a_session_whose_file_is_gone_says_so() {
+        // Some providers look under the home folder.
+        let _home = crate::test_utils::SandboxHome::new();
         let temp = tempfile::TempDir::new().unwrap();
         let open = |provider: &str, path: String| {
             load_provider_messages_paginated(provider.to_string(), path, None, None, None)
