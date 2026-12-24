@@ -3,13 +3,13 @@
  * Verifies scroll-close, resize-close, rAF arm guard, and cleanup symmetry.
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, cleanup } from "@testing-library/react";
+import { render, cleanup, screen, fireEvent, waitFor } from "@testing-library/react";
 import { ProjectContextMenu } from "../components/ProjectContextMenu";
 import type { ClaudeProject } from "../types";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (_key: string, fallback?: string) => fallback ?? _key,
+    t: (_key: string, fallback?: unknown) => (typeof fallback === "string" ? fallback : _key),
   }),
 }));
 
@@ -82,5 +82,31 @@ describe("ProjectContextMenu listener wiring", () => {
     document.dispatchEvent(new Event("scroll"));
     window.dispatchEvent(new Event("resize"));
     expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe("ProjectContextMenu on a merged row", () => {
+  afterEach(cleanup);
+
+  it("hides every spelling of the folder, each once", async () => {
+    const onHide = vi.fn();
+    const row = (actual_path: string, provider: ClaudeProject["provider"]) => ({
+      ...project,
+      path: `${provider}:${actual_path}`,
+      actual_path,
+      provider,
+    });
+    render(
+      <ProjectContextMenu
+        {...makeProps({
+          onHide,
+          project: row("C:\\Code\\app", "claude"),
+          providerSiblings: [row("/c:/Code/app", "copilot"), row("C:\\Code\\app", "codex")],
+        })}
+      />
+    );
+    fireEvent.click(screen.getByText(/hide/i));
+    await waitFor(() => expect(onHide).toHaveBeenCalledTimes(2));
+    expect(onHide.mock.calls.map(([path]) => path)).toEqual(["C:\\Code\\app", "/c:/Code/app"]);
   });
 });

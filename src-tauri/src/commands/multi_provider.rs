@@ -695,6 +695,18 @@ fn provider_search_limit(max_results: usize, filters: &Value) -> usize {
     }
 }
 
+/// Providers whose hits carry a `project_path`.
+const PATH_REPORTING_PROVIDERS: [&str; 3] = ["claude", "codex", "copilot"];
+
+/// Leaves out the providers a `projectPaths` filter would empty anyway: a hit
+/// without a `project_path` never passes it, so searching those stores (with
+/// the widened cap) only costs time and delays a stop request.
+fn drop_providers_without_paths(providers: &mut Vec<String>, filters: &Value) {
+    if crate::commands::session::has_project_paths_filter(filters) {
+        providers.retain(|p| PATH_REPORTING_PROVIDERS.contains(&p.as_str()));
+    }
+}
+
 /// Search across all (or selected) providers
 ///
 /// `cancel_group` / `cancel_seq` work as in `search_messages`: the token is
@@ -723,7 +735,7 @@ pub async fn search_all_providers(
     crate::commands::session::validate_search_filters(&search_filters)?;
     let provider_limit = provider_search_limit(max_results, &search_filters);
 
-    let providers_to_search = active_providers.unwrap_or_else(|| {
+    let mut providers_to_search = active_providers.unwrap_or_else(|| {
         vec![
             "claude".to_string(),
             "codex".to_string(),
@@ -758,6 +770,7 @@ pub async fn search_all_providers(
             "zcode".to_string(),
         ]
     });
+    drop_providers_without_paths(&mut providers_to_search, &search_filters);
     // Native loaders use the full active provider selection. WSL loaders use
     // only providers with explicit UNC-path support, so a mixed selection such
     // as ["claude", "codex"] keeps native Codex search while routing only
@@ -1398,6 +1411,33 @@ mod tests {
             serde_json::json!({ "hasToolCalls": null }),
         ] {
             assert_eq!(provider_search_limit(250, &filters), 250, "{filters}");
+        }
+    }
+
+    #[test]
+    fn a_path_filter_searches_only_providers_that_report_paths() {
+        let all = || ["claude", "codex", "gemini", "copilot", "opencode"].map(String::from);
+        for (filters, expected) in [
+            (
+                serde_json::json!({ "projectPaths": ["codex:///work/app"] }),
+                vec!["claude", "codex", "copilot"],
+            ),
+            (
+                serde_json::json!({ "projectPaths": [] }),
+                all().iter().map(String::as_str).collect(),
+            ),
+            (
+                serde_json::json!({ "projects": ["app"] }),
+                all().iter().map(String::as_str).collect(),
+            ),
+            (
+                serde_json::json!({}),
+                all().iter().map(String::as_str).collect(),
+            ),
+        ] {
+            let mut providers = all().to_vec();
+            drop_providers_without_paths(&mut providers, &filters);
+            assert_eq!(providers, expected, "{filters}");
         }
     }
 

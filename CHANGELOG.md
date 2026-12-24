@@ -11,6 +11,36 @@ listed first. Every entry without a `-fork` suffix is upstream
 `jhlee0409/claude-code-history-viewer` and is left exactly as upstream wrote it; a version
 number appearing in the fork entries does not imply an upstream release of the same number.
 
+## [1.32.2-fork.7] - Unreleased
+
+Fork release: fixes picked from upstream 1.32.2–2.2.6 for problems this fork still had. Upstream's v2 redesign and rename to Omnilogue are not merged.
+
+### Added
+- **Copilot CLI and VS Code chats show more of what happened** — reasoning, tool arguments, commands with their output, and failures (a non-zero exit code included). A VS Code chat that was edited or re-run no longer repeats its old answer, and a renamed one is listed by its title. `COPILOT_HOME` is honored. (upstream #878, #879)
+- **Prices for 16 more models** and retirement dates for 27. A retired model the provider reroutes is described as rerouted instead of failing. (#784, #824, #897, #908, #913)
+
+### Changed
+- Claude search skips lines that cannot contain the query before parsing them. The results are the same. (#650)
+- SQLite, TLS, Zstandard, `cookie`, `url` and `serde_json` are updated to patched versions. (#811, #910)
+- The Daily PR Health Digest workflow is removed. (#915)
+
+### Fixed
+- **Same-named projects were mixed in search** — Claude, Codex and Copilot hits now carry their project's path, so the project filter, the result groups and opening a hit keep such projects apart. Copilot hits had no project at all, and filtering by a Copilot project found nothing. (#724, #805)
+- **A project or message-type filter could miss hits from other providers** — they were cut to the result limit before the filter; now the limit is widened for every filter, not only for a date range. (#818)
+- **Rows without a timestamp showed the time the session was opened** — they take the time of the nearest dated row, or the file's when no row has one. (#745, #917)
+- **Rows without an id got a new one on every read**, so a search hit on one could not be located and every refresh looked like a change. (#917)
+- **Older messages** could repeat or stop loading when a file holds lines that cannot be read, and stayed locked after a failed reload. (#767, #785)
+- In a conversation continued over several files, a message in an earlier file can be located once the conversation is open. (#917)
+- A refresh that shifts the loaded window keeps following new messages at the end; an in-session search shows a message taller than the window from its start; navigator rows no longer overlap; very deep conversations no longer overflow the call stack. (#726, #763, #765, #789)
+- Text that merely mentions an image file or URL is no longer replaced by an image. (#720)
+- One Windows folder spelled two ways (`C:\a`, `/c:/a`) is one row in the project list, and hiding or labelling that row applies to all of it. (#835)
+- Saving a setting before the settings file was read no longer starts from an empty file. (#832)
+
+### Known limits
+- Opening a global search hit that lives in an earlier file of a continued conversation can still end in "session not found".
+- A row without a timestamp is dated by its neighbours in the viewer but by its file in a date-filtered search.
+- The table keeps one price per model, so usage from before a price change is estimated at the listed rate.
+
 ## [1.32.2-fork.6] - 2026-11-27
 
 Fork release: subagent and workflow transcripts are counted under their project, in search and in the statistics.

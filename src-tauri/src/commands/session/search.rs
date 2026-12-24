@@ -595,6 +595,11 @@ pub(crate) fn validate_search_filters(filters: &serde_json::Value) -> Result<(),
     Ok(())
 }
 
+/// Whether the search is narrowed to exact project paths.
+pub(crate) fn has_project_paths_filter(filters: &serde_json::Value) -> bool {
+    selected_strings(filters, "projectPaths").is_some()
+}
+
 /// Whether `filters` can drop any message at all. Reads them through the same
 /// helpers as `matches_filters`, so "no restriction" means the same in both.
 pub(crate) fn has_active_filters(filters: &serde_json::Value) -> bool {
@@ -719,13 +724,13 @@ fn selected_strings<'a>(filters: &'a serde_json::Value, key: &str) -> Option<Vec
 /// path carries a `\\?\` (or `\\?\UNC\`) verbatim prefix. The key folds those
 /// so a selected path matches however it was spelled. Elsewhere `\` is an
 /// ordinary filename character and case is significant, so the identity is
-/// its own key.
+/// its own key. A `copilot://` identity is base64, where case always counts.
 fn project_path_key(path: &str) -> Cow<'_, str> {
     project_path_key_for(path, cfg!(windows))
 }
 
 fn project_path_key_for(path: &str, windows: bool) -> Cow<'_, str> {
-    if !windows {
+    if !windows || path.starts_with("copilot://") {
         return Cow::Borrowed(path);
     }
     let (prefix, rest) = match path.strip_prefix(r"\\?\UNC\") {
@@ -2841,6 +2846,19 @@ mod tests {
         assert_eq!(kept_by_path_filter(None, "codex:///work/app"), 0);
     }
 
+    #[test]
+    fn test_copilot_identity_keeps_its_letter_case() {
+        // Two different base64 references that differ only by letter case.
+        assert_ne!(
+            project_path_key_for("copilot://QUJj", true),
+            project_path_key_for("copilot://qujJ", true)
+        );
+        assert_eq!(
+            project_path_key_for("codex:///C:/Work/App", true),
+            project_path_key_for("codex:///c:/work/app", true)
+        );
+    }
+
     // ---- Raw-line pre-check ----
 
     #[tokio::test]
@@ -2852,8 +2870,8 @@ mod tests {
             &[
                 create_sample_user_message("hit", "s", "has RAWPROBE1 inside"),
                 create_sample_user_message("miss", "s", "nothing here"),
-                create_sample_user_message("ansi", "s", r"[31mred[0m"),
-                create_sample_user_message("escaped", "s", r"rawprobe1"),
+                create_sample_user_message("ansi", "s", r"\u001b[31mred\u001b[0m"),
+                create_sample_user_message("escaped", "s", r"\u0072awprobe1"),
             ],
         );
 

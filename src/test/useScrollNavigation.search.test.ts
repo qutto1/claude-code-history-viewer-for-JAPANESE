@@ -79,6 +79,8 @@ describe("useScrollNavigation — search scroll (#429)", () => {
 
     renderHook(() =>
       useScrollNavigation({
+        messageUuids: [],
+        messageUpdateKind: "replace",
         scrollContainerRef: makeScrollRef(viewport),
         currentMatchUuid: "msg-1",
         currentMatchIndex: 2,
@@ -107,6 +109,8 @@ describe("useScrollNavigation — search scroll (#429)", () => {
 
     renderHook(() =>
       useScrollNavigation({
+        messageUuids: [],
+        messageUpdateKind: "replace",
         scrollContainerRef: makeScrollRef(viewport),
         currentMatchUuid: "msg-2",
         currentMatchIndex: 0,
@@ -135,6 +139,8 @@ describe("useScrollNavigation — search scroll (#429)", () => {
 
     renderHook(() =>
       useScrollNavigation({
+        messageUuids: [],
+        messageUpdateKind: "replace",
         scrollContainerRef: makeScrollRef(viewport),
         currentMatchUuid: "msg-2", // target is NOT the message holding the mark
         currentMatchIndex: 0,
@@ -166,6 +172,8 @@ describe("useScrollNavigation — rows taller than the viewport (#779)", () => {
   const renderSearch = (viewport: HTMLElement, scrollToIndex: Mock, rowSize: number) =>
     renderHook(() =>
       useScrollNavigation({
+        messageUuids: [],
+        messageUpdateKind: "replace",
         scrollContainerRef: makeScrollRef(viewport),
         currentMatchUuid: "msg-2",
         currentMatchIndex: 0,

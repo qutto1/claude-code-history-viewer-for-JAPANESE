@@ -40,9 +40,9 @@ interface UseScrollNavigationOptions {
   /** Reports whether the message viewport is close enough to live-follow new writes. */
   onNearBottomChange?: (nearBottom: boolean) => void;
   /** Chronological source UUIDs, before display filtering and row grouping. */
-  messageUuids?: readonly string[];
+  messageUuids: readonly string[];
   /** Only a live refresh may follow; older-page loads and filter reloads may not. */
-  messageUpdateKind?: MessageUpdateKind;
+  messageUpdateKind: MessageUpdateKind;
 }
 
 interface UseScrollNavigationReturn {
@@ -67,8 +67,8 @@ export const useScrollNavigation = ({
   scrollElementReady = false,
   targetMessageUuid,
   onNearBottomChange,
-  messageUuids = EMPTY_MESSAGE_UUIDS,
-  messageUpdateKind = "replace",
+  messageUuids,
+  messageUpdateKind,
 }: UseScrollNavigationOptions): UseScrollNavigationReturn => {
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [showScrollToTop, setShowScrollToTop] = useState(false);

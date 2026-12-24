@@ -1500,10 +1500,10 @@
       "provider": "google",
       "source": "https://ai.google.dev/gemini-api/docs/pricing",
       "verifiedAt": "2026-11-22",
-      "note": "Promotional paid-tier rate through 2026-11-30; doubles from 2026-12-01 (input $4.00, output $20.00, cache read $0.20). Implicit caching only.",
-      "input": 2,
-      "output": 10,
-      "cacheRead": 0.1,
+      "note": "Paid-tier rate from 2026-12-01; usage up to 2026-11-30 was billed at a promotional half rate (input $2.00, output $10.00, cache read $0.10), so older usage reads high. Implicit caching only.",
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
       "cacheWrite": null
     },
     "gemini-4-neon": {
@@ -1520,13 +1520,13 @@
       "provider": "google",
       "source": "https://ai.google.dev/gemini-api/docs/pricing",
       "verifiedAt": "2026-11-22",
-      "note": "Promotional paid-tier rate through 2026-11-30; doubles from 2026-12-01 (input $4.00, output $20.00, cache read $0.20). Implicit caching only. Deprecated; from 2026-12-15 requests route to gemini-4-carbon and bill at its rates.",
+      "note": "Paid-tier rate from 2026-12-01; usage up to 2026-11-30 was billed at a promotional half rate (input $2.00, output $10.00, cache read $0.10), so older usage reads high. Implicit caching only. Deprecated; from 2026-12-15 requests route to gemini-4-carbon and bill at its rates.",
       "deprecatedAt": "2026-12-15",
       "replacedBy": "gemini-4-carbon",
       "routedTo": "gemini-4-carbon",
-      "input": 2,
-      "output": 10,
-      "cacheRead": 0.1,
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
       "cacheWrite": null
     },
     "gemini-4-hydrogen": {

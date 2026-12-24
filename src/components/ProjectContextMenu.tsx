@@ -147,17 +147,28 @@ export const ProjectContextMenu: React.FC<ProjectContextMenuProps> = ({
     ? t("project.copyLastKnownPath", "Copy last-known path")
     : t("project.copyPath");
 
+  // A merged row can hold one folder under several spellings, and metadata is
+  // keyed by the exact path: apply a change to each of them, one after another.
+  const applyToRow = async (apply: (projectPath: string) => unknown) => {
+    const paths = new Set(
+      [project, ...providerSiblings].map((entry) => entry.actual_path)
+    );
+    for (const path of paths) {
+      await apply(path);
+    }
+  };
+
   const handleHideClick = () => {
     if (isHidden) {
-      onUnhide(project.actual_path);
+      void applyToRow(onUnhide);
     } else {
-      onHide(project.actual_path);
+      void applyToRow(onHide);
     }
     onClose();
   };
 
   const handleSaveEnvironmentLabel = () => {
-    onSetEnvironmentLabel?.(project.actual_path, environmentDraft);
+    void applyToRow((path) => onSetEnvironmentLabel?.(path, environmentDraft));
     onClose();
   };
 
@@ -305,7 +316,7 @@ export const ProjectContextMenu: React.FC<ProjectContextMenuProps> = ({
                         type="button"
                         aria-pressed={isActive}
                         onClick={() => {
-                          onSetRoutine(project.actual_path, value);
+                          void applyToRow((path) => onSetRoutine(path, value));
                           onClose();
                         }}
                         className={cn(
