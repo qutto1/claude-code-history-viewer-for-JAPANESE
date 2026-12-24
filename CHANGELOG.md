@@ -11,7 +11,7 @@ listed first. Every entry without a `-fork` suffix is upstream
 `jhlee0409/claude-code-history-viewer` and is left exactly as upstream wrote it; a version
 number appearing in the fork entries does not imply an upstream release of the same number.
 
-## [1.32.2-fork.8] - Unreleased
+## [1.32.2-fork.8] - 2026-12-25
 
 ### Added
 - **The desktop app shows new messages without a refresh** — the open session and its project's list update a few seconds after the files change. Until now only the WebUI did this: the desktop app never started its file watcher. It is on by default; turn it off under Settings → Session auto refresh → Live refresh. While you are scrolled up nothing moves; the new messages load when you are back at the end. Sessions listed with "load more" stay listed; a session whose file is deleted leaves the list. An open Copilot CLI sub-agent run is updated too. A refresh that fails (the open session's file was deleted) is a notification; what is on screen stays. It covers Claude Code (the main folder, custom directories), Codex, Copilot, OpenCode, Kilo Code, Kimi, Pi, Qwen, CodeBuddy, Cursor Agent, Open Interpreter and Mistral Vibe on local drives; for those whose files do not name their project (Codex and Copilot among them) the list is updated when the open session changes. The periodic refresh stays for everything else: network locations (shares, mapped drives, `\\wsl.localhost`), VS Code chats and the other providers. The WebUI server no longer watches network locations and VS Code chats either. Launch does not read the history files for this. (upstream #804, #820, #825, #831)
