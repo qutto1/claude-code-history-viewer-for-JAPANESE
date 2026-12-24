@@ -63,7 +63,7 @@
 //! must carry a hash of the table in its key.
 
 use super::{
-    capture_session_title, dedup_usage_key, extract_token_usage,
+    capture_session_title, claude_project_dir_name, dedup_usage_key, extract_token_usage,
     extract_token_usage_from_global_entry, full_usage_growth, merge_model_context_usage,
     parse_global_stats_entry_simd, parse_raw_log_entry_simd, parse_timestamp_utc,
     should_include_stats_entry, token_usage_has_token_fields, track_skill_and_subagent_usage,
@@ -760,7 +760,7 @@ fn first_included_session_id<'a>(
 /// Compose the global-stats per-file result from the cached aggregate.
 pub(super) fn compose_global(
     aggregate: &FileAggregate,
-    project_name: String,
+    project_dir: &Path,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
 ) -> Composed<SessionFileStats> {
@@ -769,7 +769,8 @@ pub(super) fn compose_global(
     };
 
     let mut stats = SessionFileStats {
-        project_name,
+        project_name: claude_project_dir_name(project_dir),
+        project_path: project_dir.to_string_lossy().to_string(),
         provider: StatsProvider::Claude,
         ..Default::default()
     };
@@ -1232,6 +1233,7 @@ mod tests {
         assert_eq!(a.first_message, b.first_message, "first_message");
         assert_eq!(a.last_message, b.last_message, "last_message");
         assert_eq!(a.project_name, b.project_name, "project_name");
+        assert_eq!(a.project_path, b.project_path, "project_path");
         assert_eq!(a.provider, b.provider, "provider");
     }
 
@@ -1458,20 +1460,16 @@ mod tests {
             let aggregate =
                 build_global_file_aggregate(&file, mode).expect("global aggregate builds");
             for (s, e) in &filters {
-                let composed = match compose_global(
-                    &aggregate,
-                    claude_session_project_name(&file),
-                    s.as_ref(),
-                    e.as_ref(),
-                ) {
-                    Composed::Ready(stats) => stats,
-                    Composed::NeedsFullScan => {
-                        panic!("day-aligned filter must compose from daily buckets")
-                    }
-                };
+                let composed =
+                    match compose_global(&aggregate, &project_dir, s.as_ref(), e.as_ref()) {
+                        Composed::Ready(stats) => stats,
+                        Composed::NeedsFullScan => {
+                            panic!("day-aligned filter must compose from daily buckets")
+                        }
+                    };
                 let scanned = scan_session_file_for_global_stats(
                     &file,
-                    &claude_session_project_name(&file),
+                    &project_dir,
                     mode,
                     s.as_ref(),
                     e.as_ref(),
@@ -1524,14 +1522,13 @@ mod tests {
         .into_iter()
         .collect();
 
-        let name = claude_session_project_name(&file);
         let mode = StatsMode::BillingTotal;
-        let scanned = scan_session_file_for_global_stats(&file, &name, mode, None, None)
+        let scanned = scan_session_file_for_global_stats(&file, &project_dir, mode, None, None)
             .expect("scan produces stats");
         assert_eq!(context_buckets(&scanned.model_context_usage), expected);
 
         let aggregate = build_global_file_aggregate(&file, mode).expect("aggregate builds");
-        let Composed::Ready(composed) = compose_global(&aggregate, name, None, None) else {
+        let Composed::Ready(composed) = compose_global(&aggregate, &project_dir, None, None) else {
             panic!("unfiltered composition must be ready");
         };
         assert_global_stats_eq(&composed, &scanned);
@@ -1595,7 +1592,6 @@ mod tests {
         .into_iter()
         .collect();
 
-        let name = claude_session_project_name(&file);
         let mode = StatsMode::BillingTotal;
         let aggregate = build_global_file_aggregate(&file, mode).expect("aggregate builds");
         let filters: [FilterRange; 2] = [
@@ -1607,13 +1603,18 @@ mod tests {
         ];
         for (s, e) in &filters {
             let Composed::Ready(composed) =
-                compose_global(&aggregate, name.clone(), s.as_ref(), e.as_ref())
+                compose_global(&aggregate, &project_dir, s.as_ref(), e.as_ref())
             else {
                 panic!("day-aligned filter must compose from daily buckets");
             };
-            let scanned =
-                scan_session_file_for_global_stats(&file, &name, mode, s.as_ref(), e.as_ref())
-                    .expect("scan produces stats");
+            let scanned = scan_session_file_for_global_stats(
+                &file,
+                &project_dir,
+                mode,
+                s.as_ref(),
+                e.as_ref(),
+            )
+            .expect("scan produces stats");
             assert_eq!(context_buckets(&scanned.model_context_usage), expected);
             assert_global_stats_eq(&composed, &scanned);
         }
@@ -1713,19 +1714,13 @@ mod tests {
         let mode = StatsMode::BillingTotal;
 
         let global = build_global_file_aggregate(&file, mode).expect("global aggregate");
-        let composed_global =
-            match compose_global(&global, claude_session_project_name(&file), None, None) {
-                Composed::Ready(stats) => stats,
-                Composed::NeedsFullScan => panic!("unfiltered compose must be ready"),
-            };
-        let scanned_global = scan_session_file_for_global_stats(
-            &file,
-            &claude_session_project_name(&file),
-            mode,
-            None,
-            None,
-        )
-        .expect("global scan");
+        let composed_global = match compose_global(&global, &project_dir, None, None) {
+            Composed::Ready(stats) => stats,
+            Composed::NeedsFullScan => panic!("unfiltered compose must be ready"),
+        };
+        let scanned_global =
+            scan_session_file_for_global_stats(&file, &project_dir, mode, None, None)
+                .expect("global scan");
         assert_eq!(scanned_global.token_distribution.output, 95 + 7);
         assert_eq!(scanned_global.token_distribution.input, 100 + 20);
         assert_global_stats_eq(&composed_global, &scanned_global);
@@ -1893,27 +1888,17 @@ mod tests {
             if pipeline == "global" {
                 let aggregate = build_global_file_aggregate(&file, mode).expect("aggregate builds");
                 assert!(matches!(
-                    compose_global(&aggregate, "p".to_string(), Some(&s), Some(&e)),
+                    compose_global(&aggregate, Path::new("p"), Some(&s), Some(&e)),
                     Composed::NeedsFullScan
                 ));
                 // Unfiltered composition remains exact.
-                let composed = match compose_global(
-                    &aggregate,
-                    claude_session_project_name(&file),
-                    None,
-                    None,
-                ) {
+                let composed = match compose_global(&aggregate, temp_dir.path(), None, None) {
                     Composed::Ready(stats) => stats,
                     Composed::NeedsFullScan => panic!("unfiltered composition is always exact"),
                 };
-                let scanned = scan_session_file_for_global_stats(
-                    &file,
-                    &claude_session_project_name(&file),
-                    mode,
-                    None,
-                    None,
-                )
-                .expect("scan produces stats");
+                let scanned =
+                    scan_session_file_for_global_stats(&file, temp_dir.path(), mode, None, None)
+                        .expect("scan produces stats");
                 assert_global_stats_eq(&composed, &scanned);
             } else {
                 let aggregate =
@@ -1927,11 +1912,12 @@ mod tests {
 
         // The wrapper's filtered result equals the scan: usage counted once,
         // attributed to the first in-range row (the day-2 duplicate).
-        let name = claude_session_project_name(&file);
-        let wrapped = process_session_file_for_global_stats(&file, &name, mode, Some(&s), Some(&e))
-            .expect("wrapper result");
-        let scanned = scan_session_file_for_global_stats(&file, &name, mode, Some(&s), Some(&e))
-            .expect("scan result");
+        let wrapped =
+            process_session_file_for_global_stats(&file, temp_dir.path(), mode, Some(&s), Some(&e))
+                .expect("wrapper result");
+        let scanned =
+            scan_session_file_for_global_stats(&file, temp_dir.path(), mode, Some(&s), Some(&e))
+                .expect("scan result");
         assert_global_stats_eq(&wrapped, &scanned);
         assert_eq!(wrapped.total_tokens, 110);
     }
@@ -1978,21 +1964,23 @@ mod tests {
 
         let mode = StatsMode::BillingTotal;
         // Warm the cache with an unfiltered call.
-        let name = claude_session_project_name(&file);
-        process_session_file_for_global_stats(&file, &name, mode, None, None).expect("warm call");
+        process_session_file_for_global_stats(&file, &project_dir, mode, None, None)
+            .expect("warm call");
         assert_eq!(test_build_count(&file), 1);
 
         let s = dt("2025-03-02T00:00:00Z");
         let e = dt("2025-03-02T23:59:59.999Z");
-        let cached = process_session_file_for_global_stats(&file, &name, mode, Some(&s), Some(&e))
-            .expect("cached filtered result");
+        let cached =
+            process_session_file_for_global_stats(&file, &project_dir, mode, Some(&s), Some(&e))
+                .expect("cached filtered result");
         assert_eq!(
             test_build_count(&file),
             1,
             "filtered call must not re-parse"
         );
-        let scanned = scan_session_file_for_global_stats(&file, &name, mode, Some(&s), Some(&e))
-            .expect("cold filtered result");
+        let scanned =
+            scan_session_file_for_global_stats(&file, &project_dir, mode, Some(&s), Some(&e))
+                .expect("cold filtered result");
         assert_global_stats_eq(&cached, &scanned);
         // Day 2 of the fixture: skill row (33) + sidechain row (1100).
         assert_eq!(cached.total_tokens, 1133);

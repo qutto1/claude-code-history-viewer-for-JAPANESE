@@ -1177,6 +1177,9 @@ struct SessionFileStats {
     first_message: Option<DateTime<Utc>>,
     last_message: Option<DateTime<Utc>>,
     project_name: String,
+    /// Same value as `ClaudeProject::path`; with `provider` it identifies the
+    /// project, `project_name` is only its label.
+    project_path: String,
     provider: StatsProvider,
 }
 
@@ -1216,9 +1219,12 @@ fn claude_session_project_name(session_path: &Path) -> String {
 /// Served from the per-file daily-aggregate cache when the file is unchanged
 /// and the date filter composes from daily buckets; otherwise falls back to
 /// the full scan (see the `cache` module design note).
+///
+/// `project_dir` is the project folder the file was listed under. It gives the
+/// project's name and identity, so nested transcripts count toward it.
 fn process_session_file_for_global_stats(
     session_path: &PathBuf,
-    project_name: &str,
+    project_dir: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
@@ -1227,12 +1233,12 @@ fn process_session_file_for_global_stats(
         cache::build_global_file_aggregate(session_path, mode)
     }) {
         if let cache::Composed::Ready(stats) =
-            cache::compose_global(&aggregate, project_name.to_string(), s_limit, e_limit)
+            cache::compose_global(&aggregate, project_dir, s_limit, e_limit)
         {
             return Some(stats);
         }
     }
-    scan_session_file_for_global_stats(session_path, project_name, mode, s_limit, e_limit)
+    scan_session_file_for_global_stats(session_path, project_dir, mode, s_limit, e_limit)
 }
 
 /// Process a single session file using lightweight deserialization for global stats.
@@ -1241,7 +1247,7 @@ fn process_session_file_for_global_stats(
 /// Full-scan path for global stats (cache miss / non-composable date filter).
 fn scan_session_file_for_global_stats(
     session_path: &PathBuf,
-    project_name: &str,
+    project_dir: &Path,
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
     e_limit: Option<&DateTime<Utc>>,
@@ -1253,7 +1259,8 @@ fn scan_session_file_for_global_stats(
     let mmap = unsafe { Mmap::map(&file) }.ok()?;
 
     let mut stats = SessionFileStats {
-        project_name: project_name.to_string(),
+        project_name: claude_project_dir_name(project_dir),
+        project_path: project_dir.to_string_lossy().to_string(),
         provider: StatsProvider::Claude,
         ..Default::default()
     };
@@ -1454,6 +1461,7 @@ fn calculate_session_duration(
 fn build_global_session_file_stats_from_messages(
     provider: StatsProvider,
     project_name: String,
+    project_path: String,
     messages: &[ClaudeMessage],
     mode: StatsMode,
     s_limit: Option<&DateTime<Utc>>,
@@ -1465,6 +1473,7 @@ fn build_global_session_file_stats_from_messages(
 
     let mut stats = SessionFileStats {
         project_name,
+        project_path,
         provider,
         ..Default::default()
     };
@@ -1747,17 +1756,13 @@ fn collect_provider_global_file_stats(
             return (Vec::new(), project_keys);
         };
         let mut all_stats = Vec::with_capacity(sessions.len());
-        for (project_display_name, messages) in sessions {
-            project_keys.insert(format!(
-                "cursor:{}",
-                project_display_name
-                    .strip_suffix(" [cursor]")
-                    .unwrap_or(&project_display_name)
-            ));
+        for session in sessions {
+            project_keys.insert(format!("cursor:{}", session.project_path));
             if let Some(stats) = build_global_session_file_stats_from_messages(
                 StatsProvider::Cursor,
-                project_display_name,
-                &messages,
+                session.project_name,
+                session.project_path,
+                &session.messages,
                 mode,
                 s_limit,
                 e_limit,
@@ -1784,7 +1789,7 @@ fn collect_provider_global_file_stats(
         project_keys.insert(format!(
             "{}:{}",
             stats_provider_id(provider),
-            "Antigravity [antigravity]"
+            root.to_string_lossy()
         ));
 
         let mut all_stats = Vec::new();
@@ -1804,6 +1809,7 @@ fn collect_provider_global_file_stats(
 
             let mut stats = SessionFileStats {
                 project_name: "Antigravity [antigravity]".to_string(),
+                project_path: root.to_string_lossy().to_string(),
                 provider,
                 ..Default::default()
             };
@@ -1914,8 +1920,8 @@ fn collect_provider_global_file_stats(
 
     let provider_tag = stats_provider_id(provider);
 
-    // Collect all (project_display_name, session_file_path) pairs first
-    let mut session_tasks: Vec<(String, String)> = Vec::new();
+    // Collect all (project_display_name, project_path, session_file_path) first
+    let mut session_tasks: Vec<(String, String, String)> = Vec::new();
 
     for project in projects {
         let project_display_name = format!("{} [{}]", project.name, provider_tag);
@@ -1924,19 +1930,24 @@ fn collect_provider_global_file_stats(
         let sessions = load_stats_sessions(provider, &project.path).unwrap_or_default();
 
         for session in sessions {
-            session_tasks.push((project_display_name.clone(), session.file_path));
+            session_tasks.push((
+                project_display_name.clone(),
+                project.path.clone(),
+                session.file_path,
+            ));
         }
     }
 
     // Process all sessions in parallel
     let all_stats: Vec<SessionFileStats> = session_tasks
         .par_iter()
-        .filter_map(|(project_name, file_path)| {
+        .filter_map(|(project_name, project_path, file_path)| {
             let messages = load_stats_messages(provider, file_path).unwrap_or_default();
 
             build_global_session_file_stats_from_messages(
                 provider,
                 project_name.clone(),
+                project_path.clone(),
                 &messages,
                 mode,
                 s_limit,
@@ -5400,17 +5411,17 @@ pub async fn get_global_stats_summary(
     let s_limit = parse_date_limit(start_date, "global start_date");
     let e_limit = parse_date_limit(end_date, "global end_date");
 
-    // Phase 1: Collect all session files and their project names from the default
+    // Phase 1: Collect all session files and their project folders from the default
     // Claude root AND any user-configured custom Claude directories (#362). Without
     // the custom roots the global summary undercounts everything for users who added
     // extra Claude directories, even though the project list and search honor them.
-    // Each file keeps the name of the project folder it was listed under, so
-    // nested transcripts are not named after their parent directory.
-    let mut session_files: Vec<(String, PathBuf)> = Vec::new();
+    // Each file keeps the project folder it was listed under, so nested
+    // transcripts are not counted under their parent directory.
+    let mut session_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut project_names: HashSet<String> = HashSet::new();
 
     let collect_claude_base = |projects_path: &Path,
-                               session_files: &mut Vec<(String, PathBuf)>,
+                               session_files: &mut Vec<(PathBuf, PathBuf)>,
                                project_names: &mut HashSet<String>| {
         if !projects_path.exists() {
             return;
@@ -5425,12 +5436,11 @@ pub async fn get_global_stats_summary(
         };
         log_skipped_history(projects_path, &listing.links, &listing.errors);
         for project_path in listing.dirs {
-            let project_name = claude_project_dir_name(&project_path);
-            project_names.insert(format!("claude:{project_name}"));
+            project_names.insert(format!("claude:{}", project_path.to_string_lossy()));
             session_files.extend(
                 claude_project_session_files(&project_path)
                     .into_iter()
-                    .map(|file| (project_name.clone(), file)),
+                    .map(|file| (project_path.clone(), file)),
             );
         }
     };
@@ -5467,8 +5477,8 @@ pub async fn get_global_stats_summary(
     let e_ref = e_limit.as_ref();
     let mut file_stats: Vec<SessionFileStats> = session_files
         .par_iter()
-        .filter_map(|(project_name, path)| {
-            process_session_file_for_global_stats(path, project_name, mode, s_ref, e_ref)
+        .filter_map(|(project_dir, path)| {
+            process_session_file_for_global_stats(path, project_dir, mode, s_ref, e_ref)
         })
         .collect();
 
@@ -5598,15 +5608,9 @@ pub async fn get_global_stats_summary(
         file_stats.retain(|s| s.total_messages > 0);
     }
 
-    let active_project_keys: HashSet<String> = file_stats
+    let active_project_keys: HashSet<(StatsProvider, &str)> = file_stats
         .iter()
-        .map(|stats| {
-            format!(
-                "{}:{}",
-                stats_provider_id(stats.provider),
-                stats.project_name
-            )
-        })
+        .map(|stats| (stats.provider, stats.project_path.as_str()))
         .collect();
 
     // Phase 3: Aggregate results
@@ -5625,7 +5629,7 @@ pub async fn get_global_stats_summary(
         HashMap<ContextBucketKey, ModelContextStats>,
     > = HashMap::new();
     let mut model_cost_map: HashMap<(StatsProvider, String), f64> = HashMap::new();
-    let mut project_stats_map: HashMap<String, (u32, u32, u64)> = HashMap::new();
+    let mut project_stats_map: HashMap<(StatsProvider, String), ProjectRanking> = HashMap::new();
     let mut provider_stats_map: HashMap<StatsProvider, (u32, u32, u64)> = HashMap::new();
     let mut provider_projects_map: HashMap<StatsProvider, HashSet<String>> = HashMap::new();
     let mut global_first_message: Option<DateTime<Utc>> = None;
@@ -5633,7 +5637,8 @@ pub async fn get_global_stats_summary(
 
     for stats in file_stats {
         let provider = stats.provider;
-        let project_name = stats.project_name.clone();
+        let project_name = stats.project_name;
+        let project_path = stats.project_path;
 
         summary.total_messages += stats.total_messages;
         summary.total_tokens += stats.total_tokens;
@@ -5733,13 +5738,22 @@ pub async fn get_global_stats_summary(
         provider_projects_map
             .entry(provider)
             .or_default()
-            .insert(project_name.clone());
+            .insert(project_path.clone());
 
         // Aggregate project stats
-        let project_entry = project_stats_map.entry(project_name).or_insert((0, 0, 0));
-        project_entry.0 += 1; // sessions
-        project_entry.1 += stats.total_messages; // messages
-        project_entry.2 += stats.total_tokens; // tokens
+        let project_entry = project_stats_map
+            .entry((provider, project_path.clone()))
+            .or_insert_with(|| ProjectRanking {
+                project_name,
+                project_path,
+                provider_id: stats_provider_id(provider).to_string(),
+                sessions: 0,
+                messages: 0,
+                tokens: 0,
+            });
+        project_entry.sessions += 1;
+        project_entry.messages += stats.total_messages;
+        project_entry.tokens += stats.total_tokens;
 
         // Track global first/last message
         if let Some(first) = stats.first_message {
@@ -5835,17 +5849,7 @@ pub async fn get_global_stats_summary(
         .model_distribution
         .sort_by_key(|model| Reverse(model.token_count));
 
-    summary.top_projects = project_stats_map
-        .into_iter()
-        .map(
-            |(project_name, (sessions, messages, tokens))| ProjectRanking {
-                project_name,
-                sessions,
-                messages,
-                tokens,
-            },
-        )
-        .collect();
+    summary.top_projects = project_stats_map.into_values().collect();
     summary
         .top_projects
         .sort_by_key(|project| Reverse(project.tokens));
@@ -8230,6 +8234,100 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
+    /// Projects are told apart by provider and path: two Codex folders named
+    /// `app`, and a Claude folder whose name equals their label, are three rows.
+    async fn test_global_summary_keeps_same_named_projects_separate() {
+        let temp = TempDir::new().expect("temp dir");
+        let codex_home = temp.path().join("codex");
+        let sessions = codex_home.join("sessions/2026/08");
+        fs::create_dir_all(&sessions).expect("sessions dir");
+        let _home = EnvVarGuard::set("CCHV_TEST_HOME", temp.path());
+        let _codex = EnvVarGuard::set("CODEX_HOME", &codex_home);
+        for (id, cwd, day, input) in [
+            ("first", "/work/client-a/app", "13", 10),
+            ("second", "/work/client-b/app", "14", 20),
+        ] {
+            let timestamp = format!("2026-08-{day}T10:00:00Z");
+            let lines = [
+                json!({"type": "session_meta", "timestamp": timestamp,
+                    "payload": {"id": id, "cwd": cwd}}),
+                json!({"type": "response_item", "timestamp": timestamp, "payload": {
+                "type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "separate project"}
+                ]}}),
+                json!({"type": "event_msg", "timestamp": timestamp, "payload": {
+                "type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": input, "output_tokens": input / 10
+                }}}}),
+            ];
+            let content = lines.map(|line| line.to_string()).join("\n");
+            fs::write(
+                sessions.join(format!("rollout-2026-08-{day}T10-00-00-{id}.jsonl")),
+                content,
+            )
+            .expect("rollout");
+        }
+        let claude = temp.path().join("claude");
+        write_claude_session(&claude, "app [codex]", 30, 3);
+
+        let summarize = |start: Option<&str>, end: Option<&str>| {
+            get_global_stats_summary(
+                claude.to_string_lossy().to_string(),
+                Some(vec!["claude".to_string(), "codex".to_string()]),
+                Some("billing_total".to_string()),
+                start.map(str::to_string),
+                end.map(str::to_string),
+                None,
+            )
+        };
+        let row = |provider: &str, path: &str, tokens: u64| {
+            (provider.to_string(), path.to_string(), tokens)
+        };
+
+        let summary = summarize(None, None).await.expect("global summary");
+        assert_eq!(
+            (
+                summary.total_projects,
+                summary.total_sessions,
+                summary.total_tokens
+            ),
+            (3, 3, 66)
+        );
+        let claude_project = claude.join("projects").join("app [codex]");
+        assert_eq!(
+            identities(&summary),
+            vec![
+                row("claude", &claude_project.to_string_lossy(), 33),
+                row("codex", "codex:///work/client-a/app", 11),
+                row("codex", "codex:///work/client-b/app", 22),
+            ]
+        );
+        assert!(summary
+            .top_projects
+            .iter()
+            .all(|p| p.project_name == "app [codex]"));
+        let codex = summary
+            .provider_distribution
+            .iter()
+            .find(|p| p.provider_id == "codex")
+            .expect("codex row");
+        assert_eq!((codex.projects, codex.sessions, codex.tokens), (2, 2, 33));
+
+        let filtered = summarize(
+            Some("2026-08-13T00:00:00Z"),
+            Some("2026-08-13T23:59:59.999Z"),
+        )
+        .await
+        .expect("filtered summary");
+        assert_eq!(filtered.total_projects, 1);
+        assert_eq!(
+            identities(&filtered),
+            vec![row("codex", "codex:///work/client-a/app", 11)]
+        );
+    }
+
+    #[tokio::test]
     /// Global summary must aggregate custom Claude directories, not just the default
     /// root (#362) — and must NOT when no custom paths are supplied.
     async fn test_global_summary_includes_custom_claude_paths() {
@@ -8695,6 +8793,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Claude,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &messages,
             StatsMode::BillingTotal,
             None,
@@ -8746,6 +8845,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Claude,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &messages,
             StatsMode::BillingTotal,
             None,
@@ -8784,6 +8884,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Claude,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &messages,
             StatsMode::BillingTotal,
             None,
@@ -8814,6 +8915,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Qwen,
             "qwen-project".to_string(),
+            "/fixture/project".to_string(),
             &[message],
             StatsMode::BillingTotal,
             None,
@@ -8855,6 +8957,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Codex,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &[message],
             StatsMode::BillingTotal,
             None,
@@ -8899,6 +9002,7 @@ mod tests {
         let stats = build_global_session_file_stats_from_messages(
             StatsProvider::Claude,
             "test-project".to_string(),
+            "/fixture/project".to_string(),
             &messages,
             StatsMode::BillingTotal,
             None,
@@ -9806,6 +9910,17 @@ mod tests {
         rows
     }
 
+    /// `top_projects` as (provider, path, tokens), sorted.
+    fn identities(summary: &GlobalStatsSummary) -> Vec<(String, String, u64)> {
+        let mut rows: Vec<_> = summary
+            .top_projects
+            .iter()
+            .map(|p| (p.provider_id.clone(), p.project_path.clone(), p.tokens))
+            .collect();
+        rows.sort();
+        rows
+    }
+
     #[tokio::test]
     #[serial]
     /// Subagent, workflow-agent and journal files count toward the project
@@ -9878,7 +9993,7 @@ mod tests {
         let aggregate = cache::build_global_file_aggregate(&files[1], StatsMode::BillingTotal)
             .expect("aggregate");
         assert!(matches!(
-            cache::compose_global(&aggregate, "p".to_string(), Some(&noon), None),
+            cache::compose_global(&aggregate, Path::new("p"), Some(&noon), None),
             cache::Composed::NeedsFullScan
         ));
 
@@ -9924,8 +10039,8 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    /// The same project folder name under the default and a custom root stays
-    /// one project, nested transcripts included.
+    /// The same project folder name under the default and a custom root is two
+    /// projects; nested transcripts count toward the one that holds them.
     async fn test_global_summary_names_nested_transcripts_in_custom_roots() {
         let _home = crate::test_utils::SandboxHome::new();
         let default_dir = TempDir::new().expect("default dir");
@@ -9964,11 +10079,30 @@ mod tests {
         assert_eq!(
             ranking(&summary),
             vec![
-                (PROJECT_P.to_string(), 6, 11, 11_792),
+                (PROJECT_P.to_string(), 2, 4, 132),
+                (PROJECT_P.to_string(), 4, 7, 11_660),
                 (PROJECT_Q.to_string(), 1, 2, 15),
             ]
         );
-        assert_eq!(summary.total_projects, 2);
+        let default_projects = default_dir.path().join("projects");
+        let mut expected = vec![
+            (custom_p, 132),
+            (default_projects.join(PROJECT_P), 11_660),
+            (default_projects.join(PROJECT_Q), 15),
+        ]
+        .into_iter()
+        .map(|(path, tokens)| {
+            (
+                "claude".to_string(),
+                path.to_string_lossy().to_string(),
+                tokens,
+            )
+        })
+        .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(identities(&summary), expected);
+        assert_eq!(summary.total_projects, 3);
+        assert_eq!(summary.provider_distribution[0].projects, 3);
     }
 
     #[tokio::test]

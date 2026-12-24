@@ -40,7 +40,9 @@ import {
   getRankMedal,
   hasMedal,
 } from "../utils";
-import { calculateConversationBreakdownCoverage } from "../../../utils/providers";
+import { calculateConversationBreakdownCoverage, getProviderLabel } from "../../../utils/providers";
+import { collisionHints } from "@/utils/projectIdentity";
+import { useAppStore } from "@/store/useAppStore";
 import { ModelLifecycleBadge } from "../../ModelLifecycleBadge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../ui/tooltip";
 
@@ -92,6 +94,28 @@ export const GlobalStatsView: React.FC<GlobalStatsViewProps> = ({
       calculateConversationBreakdownCoverage(globalSummary.provider_distribution),
     [globalSummary.provider_distribution]
   );
+
+  // Same-named projects show where they are: the real folder when the project
+  // is loaded, then the provider with it, and the opaque path as a last resort.
+  const projects = useAppStore((state) => state.projects);
+  const topProjects = useMemo(() => {
+    const rows = globalSummary.top_projects.slice(0, 8);
+    const hints = collisionHints(
+      rows.map(({ project_name, project_path, provider_id }) => {
+        const project = projects.find(
+          (candidate) =>
+            candidate.path === project_path && (candidate.provider ?? "claude") === provider_id
+        );
+        const location = project?.actual_path || project_path;
+        const providerLabel = getProviderLabel((key, fallback) => t(key, fallback), provider_id);
+        return {
+          label: project_name,
+          hints: location ? [location, `${providerLabel} · ${location}`, project_path] : [],
+        };
+      })
+    );
+    return rows.map((project, index) => ({ project, hint: hints[index] }));
+  }, [globalSummary.top_projects, projects, t]);
 
   const lastUpdated = useMemo(() => {
     const raw = globalSummary.date_range.last_message;
@@ -401,11 +425,11 @@ export const GlobalStatsView: React.FC<GlobalStatsViewProps> = ({
         {globalSummary.top_projects.length > 0 && (
           <SectionCard title={t("analytics.topProjects")} icon={BarChart3} colorVariant="purple">
             <div className="space-y-2">
-              {globalSummary.top_projects.slice(0, 8).map((project, index) => {
+              {topProjects.map(({ project, hint }, index) => {
                 const medal = getRankMedal(index);
                 return (
                   <div
-                    key={project.project_name}
+                    key={JSON.stringify([project.provider_id, project.project_path ?? project.project_name])}
                     className={cn(
                       "flex items-center justify-between p-2.5 rounded-lg",
                       "bg-muted/30 hover:bg-muted/50 transition-colors"
@@ -434,6 +458,11 @@ export const GlobalStatsView: React.FC<GlobalStatsViewProps> = ({
                             {project.project_name}
                           </TooltipContent>
                         </Tooltip>
+                        {hint && (
+                          <p className="text-px12 text-muted-foreground truncate" title={hint}>
+                            {hint}
+                          </p>
+                        )}
                         <p className="text-px12 text-muted-foreground">
                           {t(
                             "analytics.topProjectMeta",

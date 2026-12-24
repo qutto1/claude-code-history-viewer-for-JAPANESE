@@ -169,12 +169,9 @@ fn scan_projects_from_global(base: &Path) -> Result<Vec<ClaudeProject>, String> 
     let mut projects = Vec::with_capacity(by_workspace.len());
     for (workspace_id, acc) in by_workspace {
         let ws_path = ws_root.join(&workspace_id);
-        let (path, actual_path, name) = if is_orphan_workspace_id(&workspace_id) {
-            (
-                "cursor://workspace/unassigned".to_string(),
-                String::new(),
-                "Cursor".to_string(),
-            )
+        let path = project_path_for_workspace(&ws_root, &workspace_id);
+        let (actual_path, name) = if is_orphan_workspace_id(&workspace_id) {
+            (String::new(), "Cursor".to_string())
         } else if ws_path.is_dir() {
             let folder = read_workspace_folder(&ws_path.join("workspace.json"))
                 .unwrap_or_else(|| acc.folder_path.clone());
@@ -188,22 +185,14 @@ fn scan_projects_from_global(base: &Path) -> Result<Vec<ClaudeProject>, String> 
                         .map(|n| n.to_string_lossy().to_string())
                 })
                 .unwrap_or_else(|| workspace_id.clone());
-            (
-                format!("cursor://{}", ws_path.to_string_lossy()),
-                folder,
-                name,
-            )
+            (folder, name)
         } else {
             let name = PathBuf::from(&acc.folder_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| workspace_id.clone());
-            (
-                format!("cursor://workspace/{workspace_id}"),
-                acc.folder_path.clone(),
-                name,
-            )
+            (acc.folder_path.clone(), name)
         };
 
         projects.push(ClaudeProject {
@@ -390,9 +379,17 @@ pub fn load_stats_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, Str
     Ok(stats_messages_from_composer(&composer_id, &composer))
 }
 
-/// One-pass global stats source: open the Cursor DB once and emit
-/// `(project_display_name, stats_messages)` for every active composer.
-pub fn collect_global_stats_sessions() -> Result<Vec<(String, Vec<ClaudeMessage>)>, String> {
+/// One composer's lightweight messages with the project it belongs to.
+pub(crate) struct GlobalStatsSession {
+    pub project_name: String,
+    /// Same value as the project's path in `scan_projects`.
+    pub project_path: String,
+    pub messages: Vec<ClaudeMessage>,
+}
+
+/// One-pass global stats source: open the Cursor DB once and emit the stats
+/// messages of every active composer.
+pub(crate) fn collect_global_stats_sessions() -> Result<Vec<GlobalStatsSession>, String> {
     let base = get_base_path().ok_or("Cursor not found")?;
     let global_db = base.join("globalStorage/state.vscdb");
     if !global_db.is_file() {
@@ -434,11 +431,29 @@ pub fn collect_global_stats_sessions() -> Result<Vec<(String, Vec<ClaudeMessage>
         let project_display_name = format!("{project_name} [cursor]");
         let messages = stats_messages_from_composer(composer_id, &composer);
         if !messages.is_empty() {
-            sessions.push((project_display_name, messages));
+            sessions.push(GlobalStatsSession {
+                project_name: project_display_name,
+                project_path: project_path_for_workspace(&ws_root, &workspace_id),
+                messages,
+            });
         }
     }
 
     Ok(sessions)
+}
+
+/// `cursor://` path of a workspace bucket: the storage folder while it exists,
+/// the bare workspace id once it is gone.
+fn project_path_for_workspace(ws_root: &Path, workspace_id: &str) -> String {
+    if is_orphan_workspace_id(workspace_id) {
+        return "cursor://workspace/unassigned".to_string();
+    }
+    let ws_path = ws_root.join(workspace_id);
+    if ws_path.is_dir() {
+        format!("cursor://{}", ws_path.to_string_lossy())
+    } else {
+        format!("cursor://workspace/{workspace_id}")
+    }
 }
 
 fn resolve_project_display_name(ws_root: &Path, workspace_id: &str, folder_path: &str) -> String {
@@ -1490,6 +1505,67 @@ mod tests {
                     .and_then(|u| u.input_tokens)
                     .is_some_and(|tokens| tokens == 9001)
         }));
+    }
+
+    #[test]
+    #[serial]
+    fn global_stats_preserve_workspace_paths_for_same_named_projects() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let user_dir = temp.path();
+        fs::create_dir_all(user_dir.join("globalStorage")).unwrap();
+        // Match the canonical configured root, including macOS temp aliases.
+        let existing = user_dir
+            .canonicalize()
+            .unwrap()
+            .join("workspaceStorage/first");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(
+            existing.join("workspace.json"),
+            json!({"folder": "file:///client-a/app"}).to_string(),
+        )
+        .unwrap();
+        let conn = Connection::open(user_dir.join("globalStorage/state.vscdb")).unwrap();
+        conn.execute(
+            "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)",
+            [],
+        )
+        .unwrap();
+        for (id, folder) in [
+            ("first", "/client-a/app"),
+            ("second", "/client-b/app"),
+            ("unassigned", ""),
+        ] {
+            let composer = json!({
+                "workspaceIdentifier": {"id": id, "uri": {"fsPath": folder}},
+                "createdAt": 1_700_000_000_000u64,
+                "promptTokenBreakdown": {"totalUsedTokens": 10}
+            });
+            conn.execute(
+                "INSERT INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+                rusqlite::params![format!("composerData:{id}"), composer.to_string()],
+            )
+            .unwrap();
+        }
+        let _env = EnvVarGuard::set("CURSOR_USER_DIR", user_dir);
+        let projects = scan_projects().unwrap();
+        let rows = collect_global_stats_sessions().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.project_name == "app [cursor]")
+                .count(),
+            2
+        );
+        let actual: std::collections::HashSet<_> =
+            rows.iter().map(|row| row.project_path.as_str()).collect();
+        let expected: std::collections::HashSet<_> = projects
+            .iter()
+            .map(|project| project.path.as_str())
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(actual.contains("cursor://workspace/second"));
+        assert!(actual.contains("cursor://workspace/unassigned"));
+        assert!(actual.contains(format!("cursor://{}", existing.to_string_lossy()).as_str()));
     }
 
     /// Write a minimal valid Cursor workspace: `workspace.json` + a `state.vscdb`

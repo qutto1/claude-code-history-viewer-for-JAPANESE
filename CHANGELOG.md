@@ -14,6 +14,7 @@ number appearing in the fork entries does not imply an upstream release of the s
 ## [1.32.2-fork.8] - Unreleased
 
 ### Fixed
+- **Global statistics count same-named projects separately** — projects were merged by name, across providers and Claude folders. Each provider and path is now its own project, so the project count can go up and the top-projects rows can split; the token and cost totals stay the same. Same-named rows show where they are. Subagent and workflow records still count toward their parent project. (upstream #724)
 - Global statistics apply long-context, 1-hour cache-write and fast-tier prices to every provider, and to Claude sessions whose date filter cuts through a day. The estimated global cost can go up; model rows there are now split by service tier, as in project statistics. (upstream #902, partial)
 - **Usage is priced at the rates in effect on the day of the request** (UTC), in the statistics and in the message gutter alike, so a price change no longer reprices older usage. The gutter shows a row's price from its own time; usage without a time takes the latest listed rates. (upstream #902)
 - Prices that changed on 2026-12-01 or change on 2027-01-01, with the earlier rates kept: GPT-5.6 Sol (now 5 / 30), Gemini 4 Carbon and Argon (usage through 2026-11-30 was shown at twice its price), Gemini 2.5 Pro and Flash, Gemini 3.6 / 3.7 / 3.8 Flash. (upstream #902, #904, #908)

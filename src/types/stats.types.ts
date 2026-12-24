@@ -150,7 +150,11 @@ export interface ProjectStatsSummary {
 }
 
 export interface ProjectRanking {
+  /** Display label; not unique. */
   project_name: string;
+  /** With `provider_id`, identifies the project. Absent from an older backend. */
+  project_path?: string;
+  provider_id?: string;
   sessions: number;
   messages: number;
   tokens: number;

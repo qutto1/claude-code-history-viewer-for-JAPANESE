@@ -150,7 +150,13 @@ pub struct ModelContextStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectRanking {
+    /// Display label; not unique.
     pub project_name: String,
+    /// With `provider_id`, identifies the project.
+    #[serde(default)]
+    pub project_path: String,
+    #[serde(default)]
+    pub provider_id: String,
     pub sessions: u32,
     pub messages: u32,
     pub tokens: u64,
