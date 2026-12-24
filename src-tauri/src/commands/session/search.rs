@@ -391,10 +391,11 @@ fn search_in_file(
         parse_buffer.clear();
         parse_buffer.extend_from_slice(raw_line);
 
-        let log_entry: RawLogEntry = match simd_json::serde::from_slice(&mut parse_buffer) {
+        let mut log_entry: RawLogEntry = match simd_json::serde::from_slice(&mut parse_buffer) {
             Ok(entry) => entry,
             Err(_) => continue,
         };
+        log_entry.promote_queued_prompt();
 
         if log_entry.message_type != "user" && log_entry.message_type != "assistant" {
             continue;
@@ -2939,6 +2940,75 @@ mod tests {
             "prefiltered scan must equal the unfiltered scan for {query:?}"
         );
         assert_eq!(uuids(&prefiltered), expected_uuids, "query {query:?}");
+    }
+
+    /// A `queued_command` attachment line: a message sent while Claude Code
+    /// was working when `origin` is human, or a task notification.
+    fn raw_queued_line(uuid: &str, ts: &str, encoded: &str, human: bool) -> String {
+        let kind = if human {
+            r#""commandMode":"prompt","origin":{"kind":"human"}"#
+        } else {
+            r#""commandMode":"task-notification""#
+        };
+        format!(
+            r#"{{"type":"attachment","uuid":"{uuid}","sessionId":"s","timestamp":"{ts}","attachment":{{"type":"queued_command","prompt":"{encoded}",{kind}}}}}"#
+        )
+    }
+
+    /// The raw-line prefilter judges a queued prompt on its attachment line,
+    /// so it must keep the ones that match, however the text is encoded.
+    #[test]
+    fn test_raw_prefilter_keeps_queued_prompts() {
+        let ts = "2025-06-26T10:00:00Z";
+        let lines = vec![
+            raw_queued_line("literal", ts, "追加で確認 queuedProbe", true),
+            raw_queued_line("escaped", ts, r"\u8ffd\u52a0\u3067\u78ba\u8a8d", true),
+            raw_queued_line("notification", ts, "追加で確認 queuedProbe", false),
+            raw_user_line("unrelated", "nothing here"),
+        ];
+        assert_prefilter_equivalent(&lines, "追加で確認", &["escaped", "literal"]);
+        assert_prefilter_equivalent(&lines, "queuedprobe", &["literal"]);
+    }
+
+    /// Project, date and message-type filters keep a queued prompt: the file
+    /// pre-filter reads its file and the row passes as a user message.
+    #[tokio::test]
+    async fn test_prefilter_finds_queued_prompts_under_filters() {
+        let temp_dir = TempDir::new().unwrap();
+        let projects = temp_dir.path().join("projects");
+        let now = Utc::now();
+        let ts = (now - chrono::Duration::hours(1)).to_rfc3339();
+        write_session(
+            &projects.join("p-wanted"),
+            "s1.jsonl",
+            &[
+                raw_queued_line("q1", &ts, "queuedProbe2 from me", true),
+                raw_queued_line("n1", &ts, "queuedProbe2 task", false),
+            ],
+        );
+        write_session(
+            &projects.join("p-other"),
+            "s2.jsonl",
+            &[raw_queued_line("q2", &ts, "queuedProbe2 elsewhere", true)],
+        );
+        let mut filters = date_range(
+            now - chrono::Duration::days(2),
+            now + chrono::Duration::days(1),
+        );
+        filters["projects"] = serde_json::json!(["p-wanted"]);
+        filters["messageType"] = serde_json::json!("user");
+
+        let results = search_with(&temp_dir, "queuedProbe2", filters, None)
+            .await
+            .unwrap();
+
+        assert_eq!(uuids(&results), ["q1"]);
+        assert_eq!(results[0].message_type, "user");
+        assert_eq!(results[0].role.as_deref(), Some("user"));
+        assert_eq!(
+            results[0].content,
+            Some(serde_json::json!("queuedProbe2 from me"))
+        );
     }
 
     #[test]

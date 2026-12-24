@@ -132,6 +132,9 @@ pub struct RawLogEntry {
     pub is_compact_summary: Option<bool>,
     pub content: Option<serde_json::Value>,
 
+    // Attachment payload (for type: "attachment")
+    pub attachment: Option<serde_json::Value>,
+
     // Meta message flag (internal/command-related messages)
     #[serde(rename = "isMeta")]
     pub is_meta: Option<bool>,
@@ -140,6 +143,51 @@ pub struct RawLogEntry {
     /// "medium" / "high" / "xhigh" / "max"). A top-level field on the raw
     /// record, not nested under `message`.
     pub effort: Option<String>,
+}
+
+impl RawLogEntry {
+    /// A message the user sends while Claude Code is working is written as an
+    /// `attachment` line (`queued_command`, `commandMode: "prompt"`,
+    /// `origin.kind: "human"`), not as a `user` line (#815). Turn such a line
+    /// into the user message it is. Every other line is left unchanged,
+    /// including queued commands that are not user input (`task-notification`,
+    /// messages from a peer session). `prompt` is text, or content blocks when
+    /// images were pasted.
+    pub fn promote_queued_prompt(&mut self) {
+        if self.message_type != "attachment" || self.message.is_some() {
+            return;
+        }
+        let Some(attachment) = self
+            .attachment
+            .as_mut()
+            .filter(|a| is_queued_human_prompt(a))
+        else {
+            return;
+        };
+        let content = attachment["prompt"].take();
+        self.message_type = "user".to_string();
+        self.message = Some(MessageContent {
+            role: "user".to_string(),
+            content,
+            id: None,
+            model: None,
+            stop_reason: None,
+            usage: None,
+        });
+    }
+}
+
+/// A queued command the user typed, with a prompt: text, or content blocks.
+pub(crate) fn is_queued_human_prompt(attachment: &serde_json::Value) -> bool {
+    let str_at = |pointer: &str| attachment.pointer(pointer).and_then(|v| v.as_str());
+    str_at("/type") == Some("queued_command")
+        && str_at("/commandMode") == Some("prompt")
+        && str_at("/origin/kind") == Some("human")
+        && match attachment.get("prompt") {
+            Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+            Some(serde_json::Value::Array(blocks)) => !blocks.is_empty(),
+            _ => false,
+        }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +299,52 @@ pub struct MessagePage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn test_promote_queued_prompt_takes_only_human_prompts() {
+        let line = |attachment: serde_json::Value| -> RawLogEntry {
+            let mut entry: RawLogEntry =
+                serde_json::from_value(json!({ "type": "attachment", "attachment": attachment }))
+                    .unwrap();
+            entry.promote_queued_prompt();
+            entry
+        };
+        let queued = |mode: &str, origin: serde_json::Value, prompt: serde_json::Value| json!({ "type": "queued_command", "commandMode": mode, "origin": origin, "prompt": prompt });
+        let human = json!({ "kind": "human" });
+
+        for prompt in [
+            json!("also check B"),
+            json!([{ "type": "text", "text": "see this" }, { "type": "image" }]),
+        ] {
+            let entry = line(queued("prompt", human.clone(), prompt.clone()));
+            assert_eq!(entry.message_type, "user");
+            let message = entry.message.expect("promoted");
+            assert_eq!(message.role, "user");
+            assert_eq!(message.content, prompt);
+        }
+
+        for attachment in [
+            queued(
+                "task-notification",
+                json!({ "kind": "task-notification" }),
+                json!("done"),
+            ),
+            queued(
+                "prompt",
+                json!({ "kind": "peer" }),
+                json!("from another session"),
+            ),
+            queued("prompt", serde_json::Value::Null, json!("no origin")),
+            queued("prompt", human.clone(), json!("  ")),
+            queued("prompt", human.clone(), json!([])),
+            queued("prompt", human.clone(), serde_json::Value::Null),
+            json!({ "type": "file", "commandMode": "prompt", "origin": human, "prompt": "x" }),
+        ] {
+            let entry = line(attachment.clone());
+            assert_eq!(entry.message_type, "attachment", "{attachment}");
+            assert!(entry.message.is_none(), "{attachment}");
+        }
+    }
 
     #[test]
     fn test_token_usage_serialization() {

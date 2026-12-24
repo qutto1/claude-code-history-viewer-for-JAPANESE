@@ -14,6 +14,7 @@ number appearing in the fork entries does not imply an upstream release of the s
 ## [1.32.2-fork.8] - Unreleased
 
 ### Fixed
+- **Messages sent while Claude Code was working were missing** — Claude Code records them as attachments, so they showed no text and search and statistics skipped them. They are now your messages: shown, searchable, and counted, so message counts in the statistics can go up; under System & Other those rows move to your messages. Queued task notifications stay as they were. (upstream #815, #817)
 - **Global statistics count same-named projects separately** — projects were merged by name, across providers and Claude folders. Each provider and path is now its own project, so the project count can go up and the top-projects rows can split; the token and cost totals stay the same. Same-named rows show where they are. Subagent and workflow records still count toward their parent project. (upstream #724)
 - Global statistics apply long-context, 1-hour cache-write and fast-tier prices to every provider, and to Claude sessions whose date filter cuts through a day. The estimated global cost can go up; model rows there are now split by service tier, as in project statistics. (upstream #902, partial)
 - **Usage is priced at the rates in effect on the day of the request** (UTC), in the statistics and in the message gutter alike, so a price change no longer reprices older usage. The gutter shows a row's price from its own time; usage without a time takes the latest listed rates. (upstream #902)
