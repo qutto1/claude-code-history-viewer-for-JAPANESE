@@ -300,7 +300,7 @@ fn run_tauri() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                app.state::<watcher::WatcherState>().stop();
+                app.state::<watcher::WatcherState>().stop_on_exit();
             }
             // macOS-only: Spotlight / Dock / Finder launches don't re-exec
             // argv, so `tauri-plugin-single-instance` cannot see them. The OS
@@ -938,7 +938,7 @@ fn write_generated_token_file(token: &str) -> Option<std::path::PathBuf> {
 fn start_server_file_watcher(
     state: &std::sync::Arc<server::state::AppState>,
 ) -> Option<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>> {
-    let watch_paths = watcher::collect_watch_paths();
+    let watch_paths = watcher::collect_watch_paths(None);
     if watch_paths.is_empty() {
         eprintln!("⚠ No supported provider directories found; real-time file watcher disabled");
         return None;

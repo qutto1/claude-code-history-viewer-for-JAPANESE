@@ -28,6 +28,7 @@ import {
 import { INITIAL_PAGINATION } from "./messageSlice";
 import { nextRequestId, getRequestId } from "../../utils/requestId";
 import { notifyRefreshFailed } from "../../utils/refreshFailure";
+import { isTauri } from "../../utils/platform";
 import {
   type WebUINavigationOptions,
   writeWebUIDeepLink,
@@ -1145,6 +1146,13 @@ export const createProjectSlice: StateCreator<
       });
       await store.set("claudePath", path);
       await store.save();
+      if (isTauri()) {
+        // The desktop watcher follows the saved folder. It answers with an
+        // error when live refresh is off, which is nothing to report.
+        void api("start_file_watcher").catch((error) => {
+          console.warn("File watcher not updated:", error);
+        });
+      }
     } catch (error) {
       console.error("Failed to save claude path:", error);
     }

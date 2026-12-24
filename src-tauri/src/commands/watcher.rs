@@ -51,8 +51,8 @@ static WATCHED_FILE_SIGNATURES: OnceLock<Mutex<HashMap<PathBuf, FileSignature>>>
 /// for the `session-file-changed` events it emits.
 ///
 /// Started at launch (`sync_desktop_watcher` in `setup`), brought up to date
-/// when the custom Claude directories or the live refresh setting change,
-/// stopped on exit. Live refresh off (`settings.liveRefresh: false`, #820)
+/// when the main Claude folder, the custom Claude directories or the live
+/// refresh setting change, stopped on exit. Live refresh off (`settings.liveRefresh: false`, #820)
 /// runs no watcher. The `WebUI` server runs its own watcher
 /// (`start_server_file_watcher` in `lib.rs`).
 #[derive(Default)]
@@ -65,7 +65,7 @@ struct ActiveWatcher {
     _debouncer: Debouncer<RecommendedWatcher>,
 }
 
-/// What [`WatcherState::sync`] did.
+/// What `WatcherState::sync` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatcherSync {
     /// A watcher now runs on this many roots.
@@ -126,6 +126,15 @@ impl WatcherState {
             .take()
             .is_some()
     }
+
+    /// Stop the watcher on exit without waiting: a sync holds the lock while it
+    /// asks the file system about the roots, and a drive that does not answer
+    /// would keep the app from closing. The process ends the watcher anyway.
+    pub(crate) fn stop_on_exit(&self) {
+        if let Ok(mut slot) = self.0.try_lock() {
+            slot.take();
+        }
+    }
 }
 
 /// Create a debounced watcher on every root that can be registered, with
@@ -171,11 +180,11 @@ where
     Some((debouncer, watched))
 }
 
-/// Start the desktop watcher over [`collect_watch_paths`], or bring it up to
+/// Start the desktop watcher over `collect_watch_paths`, or bring it up to
 /// date with them; stop it when live refresh is off. Blocking (file system).
 ///
 /// The watched trees are not walked to prime signatures: a history of tens of
-/// thousands of files would be read at every launch. [`is_change_since`]
+/// thousands of files would be read at every launch. `is_change_since`
 /// decides a file's first event from its own timestamps instead.
 pub fn sync_desktop_watcher(app_handle: &AppHandle) -> WatcherSync {
     let handle = app_handle.clone();
@@ -184,7 +193,7 @@ pub fn sync_desktop_watcher(app_handle: &AppHandle) -> WatcherSync {
         || {
             let live_refresh = super::metadata::get_user_data_path()
                 .map_or(true, |path| super::metadata::live_refresh_enabled_in(&path));
-            live_refresh.then(collect_watch_paths)
+            live_refresh.then(|| collect_watch_paths(saved_claude_folder(app_handle).as_deref()))
         },
         move |event| handle_file_event(&handle, event, started),
     )
@@ -222,25 +231,49 @@ pub async fn stop_file_watcher(app_handle: AppHandle) -> Result<(), String> {
     }
 }
 
-/// The Claude roots under `home`: `~/.claude/projects` and the `projects/` of
-/// each valid custom Claude directory in `user-data.json`.
-fn claude_watch_roots(home: &Path) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let claude_projects = home.join(".claude").join("projects");
-    if claude_projects.is_dir() {
-        paths.push(claude_projects);
-    }
+/// The main Claude folder the desktop app saved (`setClaudePath` in the
+/// frontend, through the store plugin); `None` while it is `~/.claude`.
+fn saved_claude_folder(app_handle: &AppHandle) -> Option<PathBuf> {
+    let settings = tauri_plugin_store::resolve_store_path(app_handle, "settings.json").ok()?;
+    saved_claude_folder_in(&settings)
+}
 
+fn saved_claude_folder_in(settings: &Path) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(settings).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let folder = settings.get("claudePath")?.as_str()?;
+    (!folder.is_empty()).then(|| PathBuf::from(folder))
+}
+
+/// The Claude roots under `home`: the `projects/` of the main folder
+/// (`main_folder`, or `~/.claude`), of each valid custom Claude directory in
+/// `user-data.json`, and of `~/.claude`.
+///
+/// Each is spelled as the listing spells it (`scan_projects` joins `projects`
+/// to the folder as it was entered). Event paths are joined onto the watched
+/// root, and the frontend compares them with the listed ones by strict
+/// equality. A folder entered twice is watched once, as the main folder first.
+fn claude_watch_roots(home: &Path, main_folder: Option<&Path>) -> Vec<PathBuf> {
+    // Dropped before any check, which would already reach over the network
+    // (and start a stopped WSL distro).
+    let is_local = |dir: &Path| !(cfg!(windows) && is_network_path(&dir.to_string_lossy()));
+
+    let default_folder = home.join(".claude");
     let user_data = home.join(".claude-history-viewer").join("user-data.json");
-    paths.extend(
-        super::metadata::custom_claude_dirs_in(&user_data)
-            .iter()
-            // Dropped before validation, which would already reach over the
-            // network (and start a stopped WSL distro).
-            .filter(|dir| !(cfg!(windows) && is_network_path(dir)))
-            .filter_map(|dir| crate::utils::validate_custom_claude_path(Path::new(dir)).ok()),
-    );
-    paths
+    let custom = super::metadata::custom_claude_dirs_in(&user_data)
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|dir| is_local(dir) && crate::utils::validate_custom_claude_path(dir).is_ok());
+
+    let mut seen = std::collections::HashSet::new();
+    std::iter::once(main_folder.unwrap_or(&default_folder).to_path_buf())
+        .filter(|dir| is_local(dir))
+        .chain(custom)
+        .chain(std::iter::once(default_folder.clone()))
+        .map(|dir| dir.join("projects"))
+        .filter(|root| root.is_dir())
+        .filter(|root| seen.insert(root.canonicalize().unwrap_or_else(|_| root.clone())))
+        .collect()
 }
 
 /// Collect available provider directories to watch for live session file
@@ -249,11 +282,13 @@ fn claude_watch_roots(home: &Path) -> Vec<PathBuf> {
 /// Network locations are left out (#819): they would be watched over the
 /// network, and change notifications from them are not reliable. Their sessions
 /// are still read; the periodic refresh covers them.
-pub(crate) fn collect_watch_paths() -> Vec<PathBuf> {
+///
+/// `main_claude_folder` is the desktop app's saved one (`claude_watch_roots`).
+pub(crate) fn collect_watch_paths(main_claude_folder: Option<&Path>) -> Vec<PathBuf> {
     use std::collections::HashSet;
 
     let mut paths: Vec<PathBuf> = crate::utils::home_dir()
-        .map(|home| claude_watch_roots(&home))
+        .map(|home| claude_watch_roots(&home, main_claude_folder))
         .unwrap_or_default();
 
     if let Some(codex_base) = providers::codex::get_base_path() {
@@ -502,9 +537,8 @@ fn file_watch_event_since(
     event: &DebouncedEvent,
     started: Option<SystemTime>,
 ) -> Option<FileWatchEvent> {
-    // Event paths are joined onto the watched root, and the desktop watcher
-    // watches a canonicalized root, which on Windows carries the `\\?\`
-    // prefix. Every other path the frontend holds (session `file_path`,
+    // Event paths are joined onto the watched root, and a provider's root can
+    // be canonicalized, which on Windows carries the `\\?\` prefix. Every other path the frontend holds (session `file_path`,
     // project `path`) comes without it, so its strict equality checks never
     // matched and live refresh silently did nothing on Windows.
     //
@@ -651,6 +685,9 @@ fn extract_provider_paths(path: &Path) -> Option<(String, String)> {
             if let Some(paths) = extract_pi_family_paths(path) {
                 return Some(paths);
             }
+            if let Some(paths) = extract_copilot_paths(path) {
+                return Some(paths);
+            }
             if let Some((project_path, session_path)) = extract_paths(path) {
                 return Some((
                     project_path.to_string_lossy().to_string(),
@@ -707,11 +744,12 @@ fn extract_paths(path: &Path) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
 
-    // Reconstruct project path: everything up to and including project_name
-    let mut project_path = PathBuf::new();
-    for component in &components[..=projects_idx + 1] {
-        project_path.push(component);
-    }
+    // Project path: everything up to and including project_name. Taken from the
+    // path itself, which keeps the separators the folder was entered with.
+    let project_path = path
+        .ancestors()
+        .nth(len - (projects_idx + 2))?
+        .to_path_buf();
 
     // Session path is the full path
     let session_path = path.to_path_buf();
@@ -743,6 +781,22 @@ fn extract_codex_paths(path: &Path) -> Option<(String, String)> {
         "codex://watch".to_string(),
         path.to_string_lossy().to_string(),
     ))
+}
+
+/// Extract the Copilot session (CLI and desktop) from its event log,
+/// `<copilot home>/session-state/<session id>/events.jsonl`.
+///
+/// The project is grouped by the `cwd` recorded inside the log, so like Codex
+/// this emits a pseudo-project key: the frontend knows the project of the open
+/// session, and the log need not be read on every write.
+fn extract_copilot_paths(path: &Path) -> Option<(String, String)> {
+    let session_state = path.parent()?.parent()?;
+    (path.ends_with("events.jsonl") && session_state.ends_with("session-state")).then(|| {
+        (
+            "copilot-cli://watch".to_string(),
+            path.to_string_lossy().to_string(),
+        )
+    })
 }
 
 /// Extract Mistral Vibe session identifiers from files under
@@ -1188,7 +1242,7 @@ mod tests {
         let started = SystemTime::now();
         assert_eq!(
             state.sync(
-                || Some(claude_watch_roots(&home_path)),
+                || Some(claude_watch_roots(&home_path, None)),
                 move |event| {
                     if let Some(event) = file_watch_event_since(event, Some(started)) {
                         let _ = tx.send(event);
@@ -1203,6 +1257,72 @@ mod tests {
 
         assert_eq!(event.project_path, projects[0].path);
         assert_eq!(event.session_path, listed.sessions[0].file_path);
+    }
+
+    /// The same for folders entered with another case or other separators than
+    /// the file system reports: the main folder and a custom directory.
+    #[cfg(windows)]
+    #[test]
+    #[serial]
+    fn an_append_is_reported_as_listed_for_folders_entered_in_another_spelling() {
+        let temp = TempDir::new().unwrap();
+        let home = strip_windows_extended_prefix(&temp.path().canonicalize().unwrap());
+        std::env::set_var("CCHV_TEST_HOME", &home);
+        let line = concat!(
+            r#"{"type":"user","uuid":"u1","sessionId":"s1","cwd":"/tmp/app","#,
+            r#""timestamp":"2026-12-01T00:00:00Z","message":{"role":"user","content":"hi"}}"#,
+            "\n"
+        );
+        let entered: Vec<String> = ["Main-Claude", "Work-Claude"]
+            .iter()
+            .map(|name| {
+                let project = home.join(name).join("projects").join("-Tmp-App");
+                std::fs::create_dir_all(&project).unwrap();
+                std::fs::write(project.join("s1.jsonl"), line).unwrap();
+                home.join(name).to_string_lossy().to_lowercase()
+            })
+            .collect();
+        let (main, custom) = (entered[0].clone(), entered[1].replace('\\', "/"));
+        let config = home.join(".claude-history-viewer");
+        std::fs::create_dir_all(&config).unwrap();
+        let user_data = serde_json::json!({
+            "settings": { "customClaudePaths": [{ "path": custom }] }
+        });
+        std::fs::write(config.join("user-data.json"), user_data.to_string()).unwrap();
+
+        let state = WatcherState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = SystemTime::now();
+        let roots = claude_watch_roots(&home, Some(Path::new(&main)));
+        assert_eq!(
+            state.sync(
+                || Some(roots),
+                move |event| {
+                    if let Some(event) = file_watch_event_since(event, Some(started)) {
+                        let _ = tx.send(event);
+                    }
+                },
+            ),
+            WatcherSync::Started(2)
+        );
+        for folder in [main, custom] {
+            let projects = crate::commands::project::scan_projects_blocking(folder);
+            let listed = tauri::async_runtime::block_on(
+                crate::commands::session::load_project_sessions_page(
+                    projects[0].path.clone(),
+                    None,
+                    None,
+                    None,
+                ),
+            )
+            .unwrap();
+            let session = listed.sessions[0].file_path.clone();
+            std::fs::write(&session, line.repeat(2)).unwrap();
+            let event = rx.recv_timeout(Duration::from_secs(10)).expect("no event");
+            assert_eq!(event.project_path, projects[0].path);
+            assert_eq!(event.session_path, session);
+        }
+        state.stop();
     }
 
     /// Without priming, a file's first event counts only when the file was
@@ -1239,10 +1359,10 @@ mod tests {
     #[test]
     fn claude_watch_roots_has_default_and_valid_custom_roots() {
         let home = TempDir::new().unwrap();
-        assert_eq!(claude_watch_roots(home.path()), Vec::<PathBuf>::new());
+        assert_eq!(claude_watch_roots(home.path(), None), Vec::<PathBuf>::new());
         let default = home.path().join(".claude").join("projects");
         std::fs::create_dir_all(&default).unwrap();
-        assert_eq!(claude_watch_roots(home.path()), vec![default.clone()]);
+        assert_eq!(claude_watch_roots(home.path(), None), vec![default.clone()]);
 
         let custom = home.path().join("work-claude");
         std::fs::create_dir_all(custom.join("projects")).unwrap();
@@ -1260,12 +1380,62 @@ mod tests {
         std::fs::write(config.join("user-data.json"), user_data.to_string()).unwrap();
 
         assert_eq!(
-            claude_watch_roots(home.path()),
+            claude_watch_roots(home.path(), None),
+            vec![default.clone(), custom.join("projects")]
+        );
+
+        // The main folder chosen in the app, also when it is registered too.
+        let main = home.path().join("main").join(".claude");
+        std::fs::create_dir_all(main.join("projects")).unwrap();
+        assert_eq!(
+            claude_watch_roots(home.path(), Some(&main)),
             vec![
-                default,
-                std::fs::canonicalize(custom.join("projects")).unwrap()
+                main.join("projects"),
+                custom.join("projects"),
+                default.clone()
             ]
         );
+        assert_eq!(
+            claude_watch_roots(home.path(), Some(&custom)),
+            vec![custom.join("projects"), default]
+        );
+    }
+
+    #[test]
+    fn the_main_claude_folder_is_read_from_the_saved_settings() {
+        let dir = TempDir::new().unwrap();
+        let settings = dir.path().join("settings.json");
+        assert_eq!(saved_claude_folder_in(&settings), None);
+        for (content, folder) in [
+            (r#"{"claudePath":"/work/.claude"}"#, Some("/work/.claude")),
+            (r#"{"claudePath":""}"#, None),
+            ("{}", None),
+            ("not json", None),
+        ] {
+            std::fs::write(&settings, content).unwrap();
+            assert_eq!(
+                saved_claude_folder_in(&settings),
+                folder.map(PathBuf::from),
+                "{content}"
+            );
+        }
+    }
+
+    /// Exit must not wait for a sync that is still asking the file system.
+    #[test]
+    fn stopping_on_exit_does_not_wait_for_a_running_sync() {
+        let (_dir, roots) = temp_roots(1);
+        let state = WatcherState::default();
+        state.sync(
+            || {
+                // The lock is held here; waiting for it would never return.
+                state.stop_on_exit();
+                Some(roots.clone())
+            },
+            |_| {},
+        );
+        state.stop_on_exit();
+        assert!(!state.stop());
     }
 
     /// Network roots are left out of the watcher (#819); local extended and
@@ -1419,6 +1589,22 @@ mod tests {
             kind: DebouncedEventKind::Any,
         };
         assert!(to_file_watch_event(&repeated).is_none());
+    }
+
+    #[test]
+    fn copilot_session_logs_are_reported() {
+        // Under a folder named `projects`, which must not make it a Claude file.
+        let session = Path::new("/projects/.copilot/session-state/s1");
+        let log = session.join("events.jsonl");
+        assert_eq!(
+            extract_provider_paths(&log),
+            Some((
+                "copilot-cli://watch".to_string(),
+                log.to_string_lossy().to_string()
+            ))
+        );
+        assert!(extract_copilot_paths(&session.join("files/events.jsonl")).is_none());
+        assert!(extract_copilot_paths(&session.join("debug.jsonl")).is_none());
     }
 
     #[test]
