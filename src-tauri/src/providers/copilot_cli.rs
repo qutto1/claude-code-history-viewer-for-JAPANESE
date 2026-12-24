@@ -11,6 +11,8 @@
 //! * `user.message` — user prompt; `data.content` is the literal input,
 //!   `data.transformedContent` is the wrapped version sent to the model
 //!   (we skip it because it duplicates the prompt and bloats the view).
+//!   A message the CLI added itself (a skill's text, the autopilot nudge) is
+//!   a system row, not a prompt; see `is_user_prompt`.
 //! * `assistant.message` — assistant text plus `data.toolRequests[]`, each
 //!   describing a tool call with `toolCallId`, `name`, `arguments`, and
 //!   `data.reasoningText`.
@@ -19,6 +21,12 @@
 //! * `tool.execution_complete` — emitted as a `tool_result` block which is
 //!   merged into the assistant message that owns the matching `toolCallId`
 //!   (same trick as the Codex provider).
+//!
+//! Sub-agent runs (the `task` tool) write their events into the same file,
+//! each tagged with an `agentId`. The transcript leaves them out; the
+//! `SubAgent` panel lists each run ([`load_subagents`]) and opens it as
+//! `<events.jsonl>#agent=<agentId>`. Statistics and search read them with the
+//! session ([`load_messages_with_subagents`]).
 //!
 //! Projects are virtual groupings keyed by `cwd`, mirroring the Codex
 //! provider (`copilot-cli://<cwd>`).
@@ -514,29 +522,182 @@ pub fn load_sessions(
     Ok(sessions)
 }
 
-/// Stream messages out of `events.jsonl`.
-#[allow(unsafe_code)] // Required for mmap performance optimization
-pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
-    let path = Path::new(session_path);
-    if !path.exists() {
-        return Err(format!("Session file not found: {session_path}"));
+/// Marker between an `events.jsonl` path and a sub-agent id in the session
+/// path the `SubAgent` panel opens (`<events.jsonl>#agent=<agentId>`).
+const AGENT_FRAGMENT: &str = "#agent=";
+
+/// Split a session path into the `events.jsonl` path and, for a sub-agent
+/// run, its `agentId`.
+pub fn split_agent_path(session_path: &str) -> (&str, Option<&str>) {
+    match session_path.rsplit_once(AGENT_FRAGMENT) {
+        Some((events, agent)) if !agent.is_empty() && is_events_jsonl(Path::new(events)) => {
+            (events, Some(agent))
+        }
+        _ => (session_path, None),
     }
-    let canonical = validate_session_path(path, session_path)
-        .or_else(|_| validate_wsl_session_path(path, session_path))?;
+}
+
+/// Whether `session_path` is a Copilot session (`events.jsonl` under the
+/// session root, or a WSL one), with or without an `#agent=` suffix.
+pub fn is_session_path(session_path: &str) -> bool {
+    let (events_path, _) = split_agent_path(session_path);
+    is_events_jsonl(Path::new(events_path))
+        && resolve_events_path(events_path).is_ok_and(|path| path.is_file())
+}
+
+fn resolve_events_path(events_path: &str) -> Result<PathBuf, String> {
+    let path = Path::new(events_path);
+    validate_session_path(path, events_path)
+        .or_else(|_| validate_wsl_session_path(path, events_path))
+}
+
+/// The sub-agent run an event belongs to. Copilot tags every event of a run
+/// with `agentId`, at the top level or in `data`; events of the main
+/// conversation carry neither.
+fn event_agent_id(event: &Value) -> Option<&str> {
+    event
+        .get("agentId")
+        .or_else(|| event.get("data").and_then(|data| data.get("agentId")))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether a `user.message` is a prompt, by Copilot's own timeline rule: no
+/// `source`, `source: "user"`, or a source starting with `command-`,
+/// `schedule-` or `autopilot-`. Others (`skill-*` texts, the `autopilot`
+/// continuation nudge) are the CLI's. In a sub-agent run, the prompt its
+/// parent sent (`agent-<id>`) is that run's prompt.
+fn is_user_prompt(data: &Value, in_sub_agent: bool) -> bool {
+    match data.get("source").and_then(Value::as_str) {
+        None | Some("user") => true,
+        Some(source) => {
+            ["command-", "schedule-", "autopilot-"]
+                .iter()
+                .any(|prefix| source.starts_with(prefix))
+                || (in_sub_agent && source.starts_with("agent-"))
+        }
+    }
+}
+
+/// The main conversation of an `events.jsonl`, or one sub-agent run in it.
+#[derive(Default)]
+struct EventRun {
+    messages: Vec<ClaudeMessage>,
+    model: Option<String>,
+    /// The `task` call that started the run (`subagent.started.toolCallId`).
+    tool_call_id: Option<String>,
+    /// The task's description, else the agent's name.
+    title: Option<String>,
+}
+
+struct SessionRuns {
+    main: EventRun,
+    /// `(agentId, run)` in the order the runs first appear.
+    sub_agents: Vec<(String, EventRun)>,
+}
+
+/// Messages of the main conversation, or with an `#agent=<agentId>` suffix of
+/// one sub-agent run.
+pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
+    let (events_path, agent) = split_agent_path(session_path);
+    let runs = read_runs(events_path)?;
+    Ok(match agent {
+        None => runs.main.messages,
+        Some(agent) => runs
+            .sub_agents
+            .into_iter()
+            .find(|(id, _)| id == agent)
+            .map(|(_, run)| run.messages)
+            .unwrap_or_default(),
+    })
+}
+
+/// The main conversation followed by its sub-agent runs, for statistics and
+/// search; the viewer uses [`load_messages`]. Sub-agent messages are marked
+/// `is_sidechain`, so `billing_total` counts them and `conversation_only`
+/// does not, as with Claude sub-agents. An `#agent=` path yields that run.
+pub fn load_messages_with_subagents(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
+    if split_agent_path(session_path).1.is_some() {
+        return load_messages(session_path);
+    }
+    let runs = read_runs(session_path)?;
+    let mut messages = runs.main.messages;
+    for (_, run) in runs.sub_agents {
+        messages.extend(run.messages.into_iter().map(|mut message| {
+            message.is_sidechain = Some(true);
+            message
+        }));
+    }
+    Ok(messages)
+}
+
+/// One sub-agent run in a session, for the `SubAgent` panel.
+pub struct CopilotSubagent {
+    pub agent_id: String,
+    /// `<events.jsonl>#agent=<agentId>`, read by [`load_messages`].
+    pub file_path: String,
+    pub tool_call_id: Option<String>,
+    pub title: Option<String>,
+    pub message_count: usize,
+    pub first_message_time: Option<String>,
+    pub last_message_time: Option<String>,
+}
+
+/// The sub-agent runs of a session that have messages, in the order they
+/// started. An `#agent=` path lists none.
+pub fn load_subagents(session_path: &str) -> Result<Vec<CopilotSubagent>, String> {
+    if split_agent_path(session_path).1.is_some() {
+        return Ok(Vec::new());
+    }
+    Ok(read_runs(session_path)?
+        .sub_agents
+        .into_iter()
+        .filter(|(_, run)| !run.messages.is_empty())
+        .map(|(agent_id, run)| {
+            let mut times = run
+                .messages
+                .iter()
+                .map(|message| &message.timestamp)
+                .filter(|timestamp| !timestamp.is_empty());
+            let first_message_time = times.next().cloned();
+            let last_message_time = times
+                .next_back()
+                .cloned()
+                .or_else(|| first_message_time.clone());
+            CopilotSubagent {
+                file_path: format!("{session_path}{AGENT_FRAGMENT}{agent_id}"),
+                agent_id,
+                tool_call_id: run.tool_call_id,
+                title: run.title,
+                message_count: run.messages.len(),
+                first_message_time,
+                last_message_time,
+            }
+        })
+        .collect())
+}
+
+/// Read an `events.jsonl` once, giving each event to the run it belongs to,
+/// so the main conversation and the runs together hold every message.
+#[allow(unsafe_code)] // Required for mmap performance optimization
+fn read_runs(events_path: &str) -> Result<SessionRuns, String> {
+    if !Path::new(events_path).exists() {
+        return Err(format!("Session file not found: {events_path}"));
+    }
+    let canonical = resolve_events_path(events_path)?;
 
     let client = classify_client(&read_workspace_metadata(&canonical));
 
     let file = File::open(&canonical).map_err(|e| e.to_string())?;
     // SAFETY: file is opened read-only and we only read the mapping.
     let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
-    let ranges = find_line_ranges(&mmap);
 
-    let mut messages: Vec<ClaudeMessage> = Vec::new();
+    let mut main = EventRun::default();
+    let mut sub_agents: Vec<(String, EventRun)> = Vec::new();
     let mut session_id = String::new();
-    let mut current_model: Option<String> = None;
     let mut counter: u64 = 0;
 
-    for &(start, end) in &ranges {
+    for (start, end) in find_line_ranges(&mmap) {
         let mut buf = mmap[start..end].to_vec();
         let val: Value = match simd_json::from_slice(&mut buf) {
             Ok(v) => v,
@@ -554,6 +715,26 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
             None => continue,
         };
 
+        let agent_id = event_agent_id(&val);
+        let run = match agent_id {
+            None => &mut main,
+            Some(id) => {
+                let ix = sub_agents
+                    .iter()
+                    .position(|(known, _)| known == id)
+                    .unwrap_or_else(|| {
+                        // Until the run names its model, it uses its parent's.
+                        let run = EventRun {
+                            model: main.model.clone(),
+                            ..Default::default()
+                        };
+                        sub_agents.push((id.to_string(), run));
+                        sub_agents.len() - 1
+                    });
+                &mut sub_agents[ix].1
+            }
+        };
+
         match event_type {
             "session.start" | "session.resume" => {
                 if session_id.is_empty() {
@@ -562,19 +743,34 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
                     }
                 }
                 if let Some(model) = data.get("selectedModel").and_then(Value::as_str) {
-                    current_model = Some(model.to_string());
+                    run.model = Some(model.to_string());
                 }
             }
             "session.model_change" => {
                 if let Some(model) = data.get("newModel").and_then(Value::as_str) {
-                    current_model = Some(model.to_string());
+                    run.model = Some(model.to_string());
+                }
+            }
+            "subagent.started" if agent_id.is_some() => {
+                let text = |key: &str| {
+                    data.get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                };
+                run.tool_call_id = text("toolCallId");
+                run.title = text("agentDescription")
+                    .or_else(|| text("agentDisplayName"))
+                    .or_else(|| text("agentName"));
+                if let Some(model) = text("model") {
+                    run.model = Some(model);
                 }
             }
             "system.message" => {
                 if let Some(msg) =
                     convert_system_message(data, &session_id, &timestamp, &mut counter, client)
                 {
-                    messages.push(msg);
+                    run.messages.push(msg);
                 }
             }
             "user.message" => {
@@ -583,10 +779,11 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
                     val.get("id").and_then(Value::as_str),
                     &session_id,
                     &timestamp,
+                    is_user_prompt(data, agent_id.is_some()),
                     &mut counter,
                     client,
                 ) {
-                    messages.push(msg);
+                    run.messages.push(msg);
                 }
             }
             "assistant.message" => {
@@ -595,23 +792,23 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
                     val.get("id").and_then(Value::as_str),
                     &session_id,
                     &timestamp,
-                    current_model.as_deref(),
+                    run.model.as_deref(),
                     &mut counter,
                     client,
                 ) {
-                    messages.push(msg);
+                    run.messages.push(msg);
                 }
             }
             "tool.execution_complete" => {
                 if let Some((tool_use_id, block)) = build_tool_result_block(data) {
-                    merge_tool_result_into_assistant(&mut messages, &tool_use_id, block);
+                    merge_tool_result_into_assistant(&mut run.messages, &tool_use_id, block);
                 }
             }
             _ => {}
         }
     }
 
-    Ok(messages)
+    Ok(SessionRuns { main, sub_agents })
 }
 
 /// Naive case-insensitive search across every events.jsonl.
@@ -693,7 +890,9 @@ fn search_filtered(
         if session_client != client {
             continue;
         }
-        if let Ok(messages) = load_messages(&entry.path().to_string_lossy()) {
+        // A hit in a sub-agent run carries its session's id and opens that
+        // session, as with Claude sub-agents.
+        if let Ok(messages) = load_messages_with_subagents(&entry.path().to_string_lossy()) {
             // Resolved on the first hit only: same cached session info and
             // "unknown" fallback the scan groups by.
             let mut project: Option<(String, String)> = None;
@@ -828,7 +1027,9 @@ fn extract_session_info(events_path: &Path) -> Result<SessionInfo, String> {
                 }
             }
             "user.message" | "assistant.message" | "system.message" => {
-                if !is_renderable_message_event(event_type, data) {
+                // Counted as the transcript shows them, without sub-agent runs.
+                if !is_renderable_message_event(event_type, data) || event_agent_id(&val).is_some()
+                {
                     continue;
                 }
 
@@ -840,7 +1041,10 @@ fn extract_session_info(events_path: &Path) -> Result<SessionInfo, String> {
                     last_time.clone_from(&ts);
                 }
                 if summary.is_none() && event_type == "user.message" {
-                    if let Some(text) = data.and_then(|d| d.get("content")).and_then(Value::as_str)
+                    if let Some(text) = data
+                        .filter(|d| is_user_prompt(d, false))
+                        .and_then(|d| d.get("content"))
+                        .and_then(Value::as_str)
                     {
                         let preview = truncate_preview(text, 200);
                         if !preview.is_empty() {
@@ -966,11 +1170,14 @@ fn convert_system_message(
     Some(msg)
 }
 
+/// A `user.message` as a user row, or as a system row when the CLI added it
+/// (`is_prompt` false), so it is under "System & Other" and not the user's.
 fn convert_user_message(
     data: &Value,
     event_id: Option<&str>,
     session_id: &str,
     timestamp: &str,
+    is_prompt: bool,
     counter: &mut u64,
     client: ClientKind,
 ) -> Option<ClaudeMessage> {
@@ -983,16 +1190,21 @@ fn convert_user_message(
     let uuid = event_id
         .map(str::to_string)
         .unwrap_or_else(|| format!("copilot-cli-user-{counter}"));
-    Some(build_provider_message(
+    let role = if is_prompt { "user" } else { "system" };
+    let mut msg = build_provider_message(
         client.provider_id(),
         uuid,
         session_id,
         timestamp.to_string(),
-        "user",
-        Some("user"),
+        role,
+        Some(role),
         Some(body),
         None,
-    ))
+    );
+    if !is_prompt {
+        msg.level = Some("info".to_string());
+    }
+    Some(msg)
 }
 
 fn convert_assistant_message(
@@ -1681,6 +1893,215 @@ mod tests {
             (json!([{"type": "text", "text": "a.rs"}]), None)
         );
         assert_eq!(result_of("c6"), (json!("no such tool"), failed));
+    }
+
+    /// Main conversation plus two interleaved `task` runs, as Copilot writes
+    /// them into one file. 9 rows and 147 output tokens in all; 5 of the rows
+    /// and 35 of the tokens are not the main conversation's own turns.
+    fn session_with_sub_agents(root: &Path) -> PathBuf {
+        write_session(
+            root,
+            "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+            &[
+                json!({"type": "session.start", "timestamp": "2026-11-26T09:00:00.000Z",
+                    "data": {"sessionId": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "selectedModel": "gpt-4o", "context": {"cwd": "/repo"}}}),
+                json!({"type": "user.message", "id": "skill", "timestamp": "2026-11-26T09:00:00.500Z",
+                    "data": {"content": "# PDF skill\nUse pdftotext.", "source": "skill-pdf"}}),
+                json!({"type": "user.message", "id": "typed", "timestamp": "2026-11-26T09:00:01.000Z",
+                    "data": {"content": "run the steps"}}),
+                json!({"type": "assistant.message", "id": "call", "timestamp": "2026-11-26T09:00:02.000Z",
+                "data": {"messageId": "m1", "content": "", "outputTokens": 100, "toolRequests": [
+                    {"toolCallId": "c5", "name": "task", "arguments": {"name": "lister", "prompt": "list files"}},
+                    {"toolCallId": "c6", "name": "task", "arguments": {"name": "counter", "prompt": "count files"}}
+                ]}}),
+                json!({"type": "subagent.started", "agentId": "agent-7", "timestamp": "2026-11-26T09:00:04.000Z",
+                    "data": {"toolCallId": "c5", "agentName": "explore", "agentDisplayName": "lister", "agentDescription": "List files", "model": "gpt-4o-mini"}}),
+                json!({"type": "subagent.started", "agentId": "agent-8", "timestamp": "2026-11-26T09:00:04.050Z",
+                    "data": {"toolCallId": "c6", "agentName": "counter", "agentDescription": " "}}),
+                json!({"type": "user.message", "id": "sub-prompt", "agentId": "agent-7", "timestamp": "2026-11-26T09:00:04.100Z",
+                    "data": {"content": "list files", "source": "agent-eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"}}),
+                json!({"type": "assistant.message", "id": "sub-reply", "agentId": "agent-7", "timestamp": "2026-11-26T09:00:04.200Z",
+                "data": {"messageId": "s1", "content": "a.rs needle", "outputTokens": 30, "toolRequests": [
+                    {"toolCallId": "s-c1", "name": "bash", "arguments": {"command": "ls"}}
+                ]}}),
+                json!({"type": "assistant.message", "id": "sub-reply-2", "timestamp": "2026-11-26T09:00:04.300Z",
+                    "data": {"agentId": "agent-8", "messageId": "s2", "content": "2", "outputTokens": 5}}),
+                json!({"type": "tool.execution_complete", "agentId": "agent-7", "timestamp": "2026-11-26T09:00:04.400Z",
+                    "data": {"toolCallId": "s-c1", "success": true, "result": {"content": "a.rs"}}}),
+                json!({"type": "tool.execution_complete", "timestamp": "2026-11-26T09:00:05.000Z",
+                    "data": {"toolCallId": "c5", "success": true, "result": {"content": "listed"}}}),
+                json!({"type": "user.message", "id": "nudge", "timestamp": "2026-11-26T09:00:06.000Z",
+                    "data": {"content": "Keep going.", "source": "autopilot"}}),
+                json!({"type": "user.message", "id": "command", "timestamp": "2026-11-26T09:00:07.000Z",
+                    "data": {"content": "/review", "source": "command-review"}}),
+                json!({"type": "assistant.message", "id": "reply", "timestamp": "2026-11-26T09:00:08.000Z",
+                    "data": {"messageId": "m2", "content": "done", "outputTokens": 12}}),
+            ],
+        )
+    }
+
+    async fn token_stats(path: &str, mode: &str) -> crate::models::SessionTokenStats {
+        crate::commands::stats::get_session_token_stats(
+            path.to_string(),
+            None,
+            None,
+            Some(mode.to_string()),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Splitting the runs off the transcript must not lower the usage totals.
+    #[tokio::test]
+    #[serial]
+    async fn billing_total_keeps_every_row_and_output_token_of_the_file() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let tmp = TempDir::new().unwrap();
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
+        let path = session_with_sub_agents(tmp.path());
+
+        let stats = token_stats(&path.to_string_lossy(), "billing_total").await;
+        assert_eq!(stats.message_count, 9);
+        assert_eq!(stats.total_output_tokens, 147);
+
+        let project = &crate::providers::copilot::scan_projects().unwrap()[0];
+        assert_eq!(stats.project_name, project.name);
+        let summary = crate::commands::stats::get_project_stats_summary(
+            project.path.clone(),
+            None,
+            None,
+            Some("billing_total".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.total_messages, 9);
+        assert_eq!(summary.total_tokens, 147);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn conversation_only_leaves_out_sub_agents_and_injections() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let tmp = TempDir::new().unwrap();
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
+        let path = session_with_sub_agents(tmp.path());
+
+        let stats = token_stats(&path.to_string_lossy(), "conversation_only").await;
+        assert_eq!(stats.message_count, 4);
+        assert_eq!(stats.total_output_tokens, 112);
+    }
+
+    /// The panel's `#agent=` path is measured as that run alone, and named
+    /// after its project even outside `~/.copilot`.
+    #[tokio::test]
+    #[serial]
+    async fn token_stats_of_an_agent_path_cover_that_run() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let tmp = TempDir::new().unwrap();
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
+        let path = session_with_sub_agents(tmp.path());
+
+        let run = format!("{}#agent=agent-7", path.to_string_lossy());
+        let stats = token_stats(&run, "billing_total").await;
+        assert_eq!(stats.message_count, 2);
+        assert_eq!(stats.total_output_tokens, 30);
+        assert_eq!(stats.project_name, "repo");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn transcript_and_sub_agent_runs_are_read_apart() {
+        let _home = crate::test_utils::SandboxHome::new();
+        let tmp = TempDir::new().unwrap();
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
+        let file = session_with_sub_agents(tmp.path());
+        let path = file.to_string_lossy().to_string();
+        let rows = |messages: &[ClaudeMessage]| {
+            messages
+                .iter()
+                .map(|m| (m.uuid.clone(), m.message_type.clone()))
+                .collect::<Vec<_>>()
+        };
+        let row = |uuid: &str, kind: &str| (uuid.to_string(), kind.to_string());
+
+        // Texts the CLI added are kept as system rows; a command is a prompt.
+        let main = load_messages(&path).unwrap();
+        assert_eq!(
+            rows(&main),
+            [
+                row("skill", "system"),
+                row("typed", "user"),
+                row("call", "assistant"),
+                row("nudge", "system"),
+                row("command", "user"),
+                row("reply", "assistant"),
+            ]
+        );
+        assert!(main.iter().all(|m| m.is_sidechain.is_none()));
+        assert_eq!(main[0].role.as_deref(), Some("system"));
+        // The list counts what is shown and is titled by the user's prompt.
+        let info = extract_session_info(&file).unwrap();
+        assert_eq!(info.message_count, main.len());
+        assert_eq!(info.summary.as_deref(), Some("run the steps"));
+
+        let runs = crate::commands::session::get_session_subagents(path.clone())
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].agent_id, "agent-7");
+        assert_eq!(runs[0].file_path, format!("{path}#agent=agent-7"));
+        assert_eq!(runs[0].tool_use_id.as_deref(), Some("c5"));
+        assert_eq!(runs[0].summary.as_deref(), Some("List files"));
+        assert_eq!(runs[0].message_count, 2);
+        assert_eq!(
+            runs[0].first_message_time.as_deref(),
+            Some("2026-11-26T09:00:04.100Z")
+        );
+        assert_eq!(
+            runs[0].last_message_time.as_deref(),
+            Some("2026-11-26T09:00:04.200Z")
+        );
+        // A blank description falls back to the agent's name.
+        assert_eq!(runs[1].summary.as_deref(), Some("counter"));
+        assert_eq!(runs[1].last_message_time, runs[1].first_message_time);
+
+        let run = load_messages(&runs[0].file_path).unwrap();
+        assert_eq!(
+            rows(&run),
+            [row("sub-prompt", "user"), row("sub-reply", "assistant")]
+        );
+        assert_eq!(run[1].model.as_deref(), Some("gpt-4o-mini"));
+        // Its tool result joins its own call.
+        assert_eq!(run[1].content.as_ref().unwrap()[2]["content"], "a.rs");
+        // A run that names no model uses its parent's.
+        let other = load_messages(&runs[1].file_path).unwrap();
+        assert_eq!(other[0].model.as_deref(), Some("gpt-4o"));
+
+        // A run lists none of its own, and lookups stay inside the root.
+        assert!(
+            crate::commands::session::get_session_subagents(runs[0].file_path.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(is_session_path(&runs[0].file_path));
+        let outside = TempDir::new().unwrap();
+        let outside = write_events(outside.path(), &[json!({})]);
+        assert!(!is_session_path(&outside.to_string_lossy()));
+    }
+
+    #[test]
+    #[serial]
+    fn search_still_finds_sub_agent_text() {
+        let tmp = TempDir::new().unwrap();
+        let _env_guard = EnvVarGuard::set("COPILOT_HOME", tmp.path());
+        session_with_sub_agents(tmp.path());
+
+        let hits = search("needle", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uuid, "sub-reply");
+        assert_eq!(hits[0].session_id, "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+        assert_eq!(hits[0].is_sidechain, Some(true));
     }
 
     #[test]

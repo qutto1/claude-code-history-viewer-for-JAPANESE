@@ -357,6 +357,16 @@ pub fn load_messages(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
     }
 }
 
+/// Like [`load_messages`], with the sub-agent runs of a CLI / Desktop session
+/// added as sidechain messages. For statistics.
+pub fn load_messages_with_subagents(session_path: &str) -> Result<Vec<ClaudeMessage>, String> {
+    if is_vscode_session_path(session_path) {
+        vscode::load_messages(session_path)
+    } else {
+        copilot_cli::load_messages_with_subagents(session_path)
+    }
+}
+
 /// Search across all three sub-providers and merge results, capping at `limit`.
 pub fn search(query: &str, limit: usize) -> Result<Vec<ClaudeMessage>, String> {
     let mut out = Vec::new();

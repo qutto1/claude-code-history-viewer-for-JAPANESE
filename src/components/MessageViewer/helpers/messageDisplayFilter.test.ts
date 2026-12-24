@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ClaudeMessage } from "../../../types";
 import type { MessageFilter } from "../../../store/slices/filterSlice";
 import { applyMessageDisplayFilter } from "./messageDisplayFilter";
+import { getMessageKind } from "./messageKinds";
 
 const makeMessage = (
   uuid: string,
@@ -75,6 +76,32 @@ describe("system / other rows display filter", () => {
 
     const result = applyMessageDisplayFilter(messages, filter);
     expect(result.map((m) => m.uuid)).toEqual(["blob", "env", "sys", "sum"]);
+  });
+});
+
+describe("texts Copilot CLI adds to a session", () => {
+  // The backend reads a `user.message` with a CLI source (a skill's text, the
+  // autopilot nudge) as a system row.
+  const messages = [
+    makeMessage("skill", {
+      type: "system", role: "system", provider: "copilot", level: "info",
+      content: [{ type: "text", text: "# PDF skill" }],
+    }),
+    makeMessage("typed", { provider: "copilot", content: [{ type: "text", text: "run it" }] }),
+  ];
+
+  it("are no prompts", () => {
+    expect(messages.map((m) => getMessageKind(m))).toEqual(["system", "prompt"]);
+  });
+
+  it("follow the system filter, not the user role", () => {
+    const withoutSystem = allShownFilter();
+    withoutSystem.contentTypes.system = false;
+    expect(applyMessageDisplayFilter(messages, withoutSystem).map((m) => m.uuid)).toEqual(["typed"]);
+
+    const withoutUser = allShownFilter();
+    withoutUser.roles.user = false;
+    expect(applyMessageDisplayFilter(messages, withoutUser).map((m) => m.uuid)).toEqual(["skill"]);
   });
 });
 

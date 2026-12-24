@@ -629,6 +629,7 @@ fn path_under_root(path: &str, root: Option<String>) -> bool {
 }
 
 fn is_copilot_cli_session_path(session_path: &str) -> bool {
+    let (session_path, _) = providers::copilot_cli::split_agent_path(session_path);
     if !Path::new(session_path)
         .file_name()
         .is_some_and(|name| name == "events.jsonl")
@@ -1767,7 +1768,8 @@ fn load_stats_messages(
         StatsProvider::Grok => providers::grok::load_messages(session_path),
         StatsProvider::Kimi => providers::kimi::load_messages(session_path),
         StatsProvider::Antigravity => providers::antigravity::load_messages(session_path),
-        StatsProvider::Copilot => providers::copilot::load_messages(session_path),
+        // Sub-agent runs share the session's file; they count as sidechain usage.
+        StatsProvider::Copilot => providers::copilot::load_messages_with_subagents(session_path),
         StatsProvider::Ompi => providers::ompi::load_stats_messages(session_path),
         StatsProvider::Pi => providers::pi::load_stats_messages(session_path),
         StatsProvider::Gemini => providers::gemini::load_messages(session_path),
@@ -3378,6 +3380,7 @@ fn resolve_provider_project_name_from_session(
         }
         StatsProvider::Antigravity => "Antigravity".to_string(),
         StatsProvider::Copilot => {
+            let (session_path, _) = providers::copilot_cli::split_agent_path(session_path);
             if let Ok(projects) = providers::copilot::scan_projects() {
                 for project in projects {
                     if let Ok(sessions) = providers::copilot::load_sessions(&project.path, false) {

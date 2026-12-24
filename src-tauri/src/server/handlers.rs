@@ -773,8 +773,11 @@ handler_json!(
     get_session_subagents,
     SessionPathParam,
     |p: SessionPathParam| async move {
-        // OpenCode / Kilo subagents are read by provider id.
-        require_history_path_or_provider_uri(&p.session_path)?;
+        // OpenCode / Kilo subagents are read by provider id. A Copilot session
+        // is confined to Copilot's own session folder by its reader.
+        if !crate::providers::copilot_cli::is_session_path(&p.session_path) {
+            require_history_path_or_provider_uri(&p.session_path)?;
+        }
         commands::session::get_session_subagents(p.session_path).await
     }
 );
@@ -2425,5 +2428,31 @@ mod provider_uri_scope_tests {
         }))
         .await;
         assert_eq!(error_of(res).as_deref(), Some(OUTSIDE));
+    }
+
+    /// Copilot's session folder is no history root, but its runs are listed;
+    /// a file of the same name elsewhere is still refused.
+    #[tokio::test]
+    #[serial]
+    async fn subagents_of_a_copilot_session_are_served_from_its_own_folder_only() {
+        let home = crate::test_utils::SandboxHome::new();
+        let event = r#"{"type":"assistant.message","agentId":"a1","data":{"content":"x"}}"#;
+        let write = |dir: &str| {
+            let dir = home.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("events.jsonl");
+            std::fs::write(&path, event).unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let session = write(".copilot/session-state/s1");
+        let elsewhere = write("elsewhere/s1");
+        let ask =
+            |session_path: String| get_session_subagents(Json(SessionPathParam { session_path }));
+
+        let listed = ask(session.clone()).await.ok().unwrap().0;
+        assert_eq!(listed[0]["file_path"], format!("{session}#agent=a1"));
+        let nested = ask(format!("{session}#agent=a1")).await.ok().unwrap().0;
+        assert_eq!(nested, serde_json::json!([]));
+        assert_eq!(error_of(ask(elsewhere).await).as_deref(), Some(OUTSIDE));
     }
 }
