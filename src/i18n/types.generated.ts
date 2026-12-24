@@ -5,8 +5,8 @@
  * 직접 수정하지 마세요.
  *
  * 생성 명령: pnpm run generate:i18n-types
- * 생성 시간: 2026-12-23T16:30:41.668Z
- * 총 키 개수: 2046
+ * 생성 시간: 2026-12-24T20:44:35.694Z
+ * 총 키 개수: 2048
  * Namespace 수: 11
  */
 
@@ -734,7 +734,7 @@ export type SessionKeys =
   | 'sessionPicker.title';
 
 /**
- * settings namespace의 번역 키 (560개)
+ * settings namespace의 번역 키 (562개)
  * 파일: locales/{lang}/settings.json
  */
 export type SettingsKeys =
@@ -760,6 +760,8 @@ export type SettingsKeys =
   | 'settings.autoRefresh.enable'
   | 'settings.autoRefresh.interval'
   | 'settings.autoRefresh.intervalDesc'
+  | 'settings.autoRefresh.live'
+  | 'settings.autoRefresh.liveDesc'
   | 'settings.autoRefresh.minutes'
   | 'settings.autoRefresh.title'
   | 'settings.context.userWide'
@@ -3411,6 +3413,8 @@ export type TranslationKey =
   | 'settings.autoRefresh.enable'
   | 'settings.autoRefresh.interval'
   | 'settings.autoRefresh.intervalDesc'
+  | 'settings.autoRefresh.live'
+  | 'settings.autoRefresh.liveDesc'
   | 'settings.autoRefresh.minutes'
   | 'settings.autoRefresh.title'
   | 'settings.context.userWide'

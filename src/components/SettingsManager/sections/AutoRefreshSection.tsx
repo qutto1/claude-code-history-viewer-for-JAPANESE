@@ -1,9 +1,10 @@
 /**
  * AutoRefreshSection Component
  *
- * Settings section for the periodic session refresh — an app-level setting
- * stored in user metadata, independent of Claude Code's own settings scope.
- * Runs the same reload as the header's refresh button, on a timer.
+ * Settings section for the ways sessions refresh by themselves — app-level
+ * settings stored in user metadata, independent of Claude Code's own settings
+ * scope: live refresh (the desktop file watcher), and the periodic refresh,
+ * which runs the same reload as the header's refresh button on a timer.
  */
 
 import { useEffect, useState } from "react";
@@ -22,8 +23,10 @@ import {
   DEFAULT_SESSION_AUTO_REFRESH,
   SESSION_AUTO_REFRESH_MAX_MINUTES,
   SESSION_AUTO_REFRESH_MIN_MINUTES,
+  isLiveRefreshOn,
   normalizeAutoRefreshInterval,
 } from "@/types";
+import { isTauri } from "@/utils/platform";
 
 interface AutoRefreshSectionProps {
   isExpanded: boolean;
@@ -38,6 +41,7 @@ export function AutoRefreshSection({
 }: AutoRefreshSectionProps) {
   const { t } = useTranslation();
   const userMetadata = useAppStore((s) => s.userMetadata);
+  const setLiveRefreshEnabled = useAppStore((s) => s.setLiveRefreshEnabled);
   const setEnabled = useAppStore((s) => s.setSessionAutoRefreshEnabled);
   const setIntervalMinutes = useAppStore((s) => s.setSessionAutoRefreshIntervalMinutes);
 
@@ -53,6 +57,14 @@ export function AutoRefreshSection({
   useEffect(() => {
     setDraftInterval(String(savedInterval));
   }, [savedInterval]);
+
+  const handleToggleLiveRefresh = async (checked: boolean) => {
+    try {
+      await setLiveRefreshEnabled(checked);
+    } catch (err) {
+      console.error("Failed to toggle live refresh:", err);
+    }
+  };
 
   const handleToggleEnabled = async (checked: boolean) => {
     try {
@@ -87,6 +99,27 @@ export function AutoRefreshSection({
 
       <CollapsibleContent>
         <div className="space-y-3 px-3 pb-3">
+          {/* Live refresh: the WebUI server runs its own watcher, so the
+              setting only exists on the desktop */}
+          {isTauri() && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <Label htmlFor="live-refresh-enabled" className="text-sm cursor-pointer">
+                  {t("settings.autoRefresh.live")}
+                </Label>
+                <Switch
+                  id="live-refresh-enabled"
+                  checked={isLiveRefreshOn(userMetadata)}
+                  onCheckedChange={handleToggleLiveRefresh}
+                  disabled={readOnly}
+                />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.autoRefresh.liveDesc")}
+              </p>
+            </div>
+          )}
+
           <p className="text-xs text-muted-foreground">
             {t("settings.autoRefresh.description")}
           </p>

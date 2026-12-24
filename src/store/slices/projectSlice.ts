@@ -50,6 +50,11 @@ export interface ProjectSliceState {
   isLoadingSessions: boolean;
   isLoadingMoreSessions: boolean;
   isRefreshingAllConversations: boolean;
+  /**
+   * The row a list reload last put in place of `selectedSession`. That is the
+   * same session with newer metadata, not a navigation.
+   */
+  refreshedSessionRow: ClaudeSession | null;
   error: AppError | null;
   /**
    * Session pages keyed by project path, so several projects can stay expanded
@@ -120,6 +125,7 @@ const initialProjectState: ProjectSliceState = {
   isLoadingSessions: false,
   isLoadingMoreSessions: false,
   isRefreshingAllConversations: false,
+  refreshedSessionRow: null,
   error: null,
   sessionsByProject: {},
 };
@@ -815,7 +821,7 @@ export const createProjectSlice: StateCreator<
         },
       }));
       if (refreshed && get().selectedSession?.file_path === refreshed.file_path) {
-        set({ selectedSession: refreshed });
+        set({ selectedSession: refreshed, refreshedSessionRow: refreshed });
       }
 
       // Update project's session_count to match actual loaded sessions

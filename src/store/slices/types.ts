@@ -110,11 +110,13 @@ export interface AppStoreState {
   isLoadingSessions: boolean;
   isLoadingMoreSessions: boolean;
   isRefreshingAllConversations: boolean;
+  refreshedSessionRow: ClaudeSession | null;
   error: AppError | null;
 
   // Message state
   messages: ClaudeMessage[];
   messageUpdateKind: import("./messageSlice").MessageUpdateKind;
+  lastSessionLoad: import("./messageSlice").SessionLoad | null;
   pagination: PaginationState;
   isLoadingMessages: boolean;
   isLoadingTokenStats: boolean;
@@ -353,6 +355,7 @@ export interface AppStoreActions {
     update: Partial<ProjectMetadata>
   ) => Promise<void>;
   updateUserSettings: (update: Partial<UserSettings>) => Promise<void>;
+  setLiveRefreshEnabled: (enabled: boolean) => Promise<void>;
   setSessionAutoRefreshEnabled: (enabled: boolean) => Promise<void>;
   setSessionAutoRefreshIntervalMinutes: (minutes: number) => Promise<void>;
   getSessionDisplayName: (

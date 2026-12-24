@@ -103,6 +103,8 @@ export interface MetadataSliceActions {
   setWslEnabled: (enabled: boolean) => Promise<void>;
   /** Toggle a WSL distro in/out of the excluded list */
   toggleWslDistro: (distroName: string) => Promise<void>;
+  /** Turn desktop live refresh (watching the history folders) on or off (#820) */
+  setLiveRefreshEnabled: (enabled: boolean) => Promise<void>;
   /** Enable or disable the periodic session refresh */
   setSessionAutoRefreshEnabled: (enabled: boolean) => Promise<void>;
   /** Set the periodic session refresh interval, in minutes */
@@ -356,6 +358,10 @@ export const createMetadataSlice: StateCreator<
           : cp
       ),
     });
+  },
+
+  setLiveRefreshEnabled: async (enabled: boolean) => {
+    await get().updateUserSettings({ liveRefresh: enabled });
   },
 
   setSessionAutoRefreshEnabled: async (enabled: boolean) => {

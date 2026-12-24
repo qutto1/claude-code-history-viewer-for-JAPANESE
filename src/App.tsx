@@ -8,6 +8,7 @@ import { useResizablePanel } from "./hooks/useResizablePanel";
 import { useAppKeyboard } from "./hooks/useAppKeyboard";
 import { useAppInitialization } from "./hooks/useAppInitialization";
 import { useLiveStatusMessage } from "./hooks/useLiveStatusMessage";
+import { useSessionSelected } from "./hooks/useSessionSelected";
 import { useExternalLinks } from "./hooks/useExternalLinks";
 import { usePlatform } from "@/contexts/platform";
 import { AppLayout } from "@/layouts/AppLayout";
@@ -311,11 +312,12 @@ function App() {
   // exit whenever a session becomes selected (issue #390).
   // refreshAllConversations re-selects the session; that is not navigation,
   // so it is ignored here and the refresh restores the flag itself.
-  useEffect(() => {
-    if (selectedSession && !useAppStore.getState().isRefreshingAllConversations) {
+  // A list reload swaps the open session for its newer row; see the hook.
+  useSessionSelected(selectedSession, () => {
+    if (!useAppStore.getState().isRefreshingAllConversations) {
       setIsViewingGlobalStats(false);
     }
-  }, [selectedSession, setIsViewingGlobalStats]);
+  });
 
   // Sidebar resize
   const {

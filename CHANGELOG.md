@@ -13,6 +13,9 @@ number appearing in the fork entries does not imply an upstream release of the s
 
 ## [1.32.2-fork.8] - Unreleased
 
+### Added
+- **The desktop app shows new messages without a refresh** — the open session and its project's list update a few seconds after the files change. Until now only the WebUI did this: the desktop app never started its file watcher. It is on by default; turn it off under Settings → Session auto refresh → Live refresh. While you are scrolled up nothing moves; the new messages load when you are back at the end. The periodic refresh stays for what is not watched: network locations (shares, mapped drives, `\\wsl.localhost`) and VS Code chats. The WebUI server no longer watches those either. A main Claude folder other than `~/.claude` is watched when it is also registered as a custom directory. Launch does not read the history files for this. (upstream #804, #820, #825, #831)
+
 ### Fixed
 - **Messages sent while Claude Code was working were missing** — Claude Code records them as attachments, so they showed no text and search and statistics skipped them. They are now your messages: shown, searchable, and counted, so message counts in the statistics can go up; under System & Other those rows move to your messages. Queued task notifications stay as they were. (upstream #815, #817)
 - **Copilot CLI sub-agent runs are apart from your conversation** — runs started with `task` were mixed into the transcript as if you had typed their prompts. They now open from the SubAgent panel, in the WebUI too, under their own model's name when Copilot records it. Texts Copilot adds itself (a skill's instructions, the autopilot nudge) are System & Other rows, not your messages. Statistics still count all of them, so message counts and output tokens do not go down; a session's count in the list no longer includes sub-agent messages. Search still finds sub-agent text and opens its session. (upstream #878)

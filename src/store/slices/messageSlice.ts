@@ -60,9 +60,18 @@ export interface SelectSessionOptions extends WebUINavigationOptions {
   reloadReason?: ReloadReason;
 }
 
+/** A session load whose result is on screen. */
+export interface SessionLoad {
+  sessionPath: string;
+  /** When the load was requested (ms); writes before it are included. */
+  startedAt: number;
+}
+
 export interface MessageSliceState {
   messages: ClaudeMessage[];
   messageUpdateKind: MessageUpdateKind;
+  /** Lets the watcher skip a reload that another one already covered. */
+  lastSessionLoad: SessionLoad | null;
   pagination: PaginationState;
   isLoadingMessages: boolean;
   isLoadingTokenStats: boolean;
@@ -177,6 +186,7 @@ const areMessagesEquivalent = (
 const initialMessageState: MessageSliceState = {
   messages: [],
   messageUpdateKind: "replace",
+  lastSessionLoad: null,
   pagination: { ...INITIAL_PAGINATION },
   isLoadingMessages: false,
   isLoadingTokenStats: false,
@@ -484,10 +494,16 @@ export const createMessageSlice: StateCreator<
     // pagination inherited here so a failed reload can release the flag
     // without stopping a page load that began after it.
     const inheritedPagination = get().pagination;
+    const releaseInheritedPageLoad = () => {
+      if (inheritedPagination.isLoadingMore && get().pagination === inheritedPagination) {
+        set({ pagination: { ...inheritedPagination, isLoadingMore: false } });
+      }
+    };
 
     try {
       const sessionPath = session.file_path;
       const start = performance.now();
+      const lastSessionLoad: SessionLoad = { sessionPath, startedAt: Date.now() };
 
       const provider = session.provider ?? "claude";
 
@@ -516,6 +532,19 @@ export const createMessageSlice: StateCreator<
         return;
       }
 
+      // The reader scrolled up while a watcher reload was in flight. Applying
+      // it would drop rows above them and move what they are reading, so it is
+      // left out; the watcher slice reloads once they are back at the end.
+      if (
+        isInPlaceReload &&
+        options?.reloadReason === "watcher" &&
+        get().messages.length > 0 &&
+        get().activeSessionNearBottom === false
+      ) {
+        releaseInheritedPageLoad();
+        return;
+      }
+
       // Apply system message filter (client-side; window-local)
       const filteredMessages = applySystemMessageFilter(windowMessages);
       const messageUpdateKind: MessageUpdateKind =
@@ -540,7 +569,12 @@ export const createMessageSlice: StateCreator<
       };
 
       if (isInPlaceReload && areMessagesEquivalent(get().messages, filteredMessages)) {
-        set({ isLoadingMessages: false, pagination: nextPagination, messageUpdateKind });
+        set({
+          isLoadingMessages: false,
+          pagination: nextPagination,
+          messageUpdateKind,
+          lastSessionLoad,
+        });
         return;
       }
 
@@ -548,6 +582,7 @@ export const createMessageSlice: StateCreator<
       set({
         messages: filteredMessages,
         messageUpdateKind,
+        lastSessionLoad,
         pagination: nextPagination,
         isLoadingMessages: false,
       });
@@ -577,13 +612,8 @@ export const createMessageSlice: StateCreator<
       } else {
         get().setError({ type: AppErrorType.UNKNOWN, message });
       }
-      set({
-        isLoadingMessages: false,
-        ...(inheritedPagination.isLoadingMore &&
-        get().pagination === inheritedPagination
-          ? { pagination: { ...inheritedPagination, isLoadingMore: false } }
-          : {}),
-      });
+      set({ isLoadingMessages: false });
+      releaseInheritedPageLoad();
     }
   },
 

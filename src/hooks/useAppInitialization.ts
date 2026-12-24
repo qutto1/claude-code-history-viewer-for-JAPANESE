@@ -5,6 +5,9 @@ import { type SupportedLanguage } from "@/i18n";
 import { useTranslation } from "react-i18next";
 import { useFileWatcher } from "./useFileWatcher";
 import { useSessionAutoRefresh } from "./useSessionAutoRefresh";
+import { useRefreshOnWatchResume } from "./useRefreshOnWatchResume";
+import { isLiveRefreshOn } from "@/types";
+import { isTauri } from "@/utils/platform";
 
 /**
  * App initialization side effects:
@@ -24,7 +27,11 @@ export function useAppInitialization(deps: {
   const selectSession = useAppStore((s) => s.selectSession);
   const fontScale = useAppStore((s) => s.fontScale);
   const highContrast = useAppStore((s) => s.highContrast);
-  const watcherEnabled = useAppStore((s) => s.watcherEnabled);
+  // Desktop live refresh off (#820): the backend runs no watcher, so do not
+  // listen either. The WebUI keeps its server's watcher.
+  const watcherEnabled = useAppStore(
+    (s) => s.watcherEnabled && (!isTauri() || isLiveRefreshOn(s.userMetadata))
+  );
   const triggerSessionRefresh = useAppStore((s) => s.triggerSessionRefresh);
 
   const handleSessionChanged = useCallback(
@@ -40,6 +47,7 @@ export function useAppInitialization(deps: {
     enabled: watcherEnabled,
     debounceMs: 100,
   });
+  useRefreshOnWatchResume(watcherEnabled);
 
   // Timer-based refresh, opt-in from Settings. Complements the watcher above,
   // which only fires on a local filesystem event.

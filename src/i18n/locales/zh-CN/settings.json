@@ -540,6 +540,8 @@
   "settings.autoRefresh.enable": "自动刷新",
   "settings.autoRefresh.interval": "刷新间隔",
   "settings.autoRefresh.intervalDesc": "取值范围为 1 到 1440 分钟。若上一次刷新仍在进行，则跳过本次刷新。",
+  "settings.autoRefresh.live": "实时刷新",
+  "settings.autoRefresh.liveDesc": "监视历史记录文件夹，并即时更新打开的会话及其列表。不监视网络位置和 VS Code 聊天。如果应用使电脑变慢，请将其关闭。",
   "settings.autoRefresh.minutes": "分钟",
   "settingsManager.errors.mcpSaveFailed": "更新 MCP 服务器失败：{{detail}}",
   "settingsManager.errors.folderSelectFailed": "无法打开文件夹选择器：{{detail}}",

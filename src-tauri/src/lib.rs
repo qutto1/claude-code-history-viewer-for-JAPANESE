@@ -77,7 +77,7 @@ use crate::commands::{
         delete_unified_preset, get_unified_preset, load_unified_presets, save_unified_preset,
     },
     update::force_quit_and_relaunch,
-    watcher::{start_file_watcher, stop_file_watcher},
+    watcher::{self, start_file_watcher, stop_file_watcher},
     wsl::{detect_wsl_distros, is_wsl_available},
 };
 
@@ -135,7 +135,6 @@ fn run_tauri() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    use std::sync::{Arc, Mutex};
     use tauri::{Emitter, Manager};
 
     // Parse CLI args for a session preload hint (e.g. `--session <uuid>`).
@@ -179,10 +178,21 @@ fn run_tauri() {
     builder
         .manage(MetadataState::default())
         .manage(startup_session_hint)
-        .manage(Arc::new(Mutex::new(None))
-            as Arc<
-                Mutex<Option<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>>>,
-            >)
+        .manage(watcher::WatcherState::default())
+        .setup(|app| {
+            // Live refresh. Off the main thread: registering the watch roots
+            // touches the file system.
+            let handle = app.handle().clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("desktop-file-watcher".into())
+                .spawn(move || {
+                    watcher::sync_desktop_watcher(&handle);
+                })
+            {
+                log::error!("Failed to start desktop file watcher: {error}");
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             crate::cli::get_startup_session_hint,
             get_claude_folder_path,
@@ -289,6 +299,9 @@ fn run_tauri() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<watcher::WatcherState>().stop();
+            }
             // macOS-only: Spotlight / Dock / Finder launches don't re-exec
             // argv, so `tauri-plugin-single-instance` cannot see them. The OS
             // instead delivers the target as an Apple Event that Tauri
@@ -308,12 +321,6 @@ fn run_tauri() {
                         break;
                     }
                 }
-            }
-            // Prevent unused-variable warnings on non-macOS builds.
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = app;
-                let _ = event;
             }
         });
 }
@@ -931,7 +938,7 @@ fn write_generated_token_file(token: &str) -> Option<std::path::PathBuf> {
 fn start_server_file_watcher(
     state: &std::sync::Arc<server::state::AppState>,
 ) -> Option<notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>> {
-    let watch_paths = collect_watch_paths();
+    let watch_paths = watcher::collect_watch_paths();
     if watch_paths.is_empty() {
         eprintln!("⚠ No supported provider directories found; real-time file watcher disabled");
         return None;
@@ -980,250 +987,4 @@ fn start_server_file_watcher(
     }
 
     Some(debouncer)
-}
-
-/// Collect available provider directories to watch for live session file updates.
-#[cfg(feature = "webui-server")]
-fn collect_watch_paths() -> Vec<std::path::PathBuf> {
-    use std::collections::HashSet;
-    use std::path::PathBuf;
-
-    let mut paths: Vec<PathBuf> = Vec::new();
-
-    if let Some(home) = crate::utils::home_dir() {
-        let claude_projects = home.join(".claude").join("projects");
-        if claude_projects.is_dir() {
-            paths.push(claude_projects);
-        }
-
-        // Load custom Claude paths from user-data.json
-        let user_data_path = home.join(".claude-history-viewer").join("user-data.json");
-        if let Ok(content) = std::fs::read_to_string(&user_data_path) {
-            if let Ok(metadata) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(custom_paths) = metadata
-                    .get("settings")
-                    .and_then(|s| s.get("customClaudePaths"))
-                    .and_then(|v| v.as_array())
-                {
-                    for entry in custom_paths {
-                        if let Some(path_str) = entry.get("path").and_then(|p| p.as_str()) {
-                            let custom_base = PathBuf::from(path_str);
-                            if let Ok(canonical_projects) =
-                                crate::utils::validate_custom_claude_path(&custom_base)
-                            {
-                                paths.push(canonical_projects);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(codex_base) = providers::codex::get_base_path() {
-        let base = PathBuf::from(codex_base);
-        let sessions = base.join("sessions");
-        let archived_sessions = base.join("archived_sessions");
-        if sessions.is_dir() {
-            paths.push(sessions);
-        }
-        if archived_sessions.is_dir() {
-            paths.push(archived_sessions);
-        }
-    }
-
-    if let Some(kimi_base) = providers::kimi::get_base_path() {
-        let sessions = PathBuf::from(kimi_base).join("sessions");
-        if sessions.is_dir() {
-            paths.push(sessions);
-        }
-    }
-
-    // Kimi Code (the `~/.kimi-code` rewrite) sessions. Symlinked sessions
-    // roots are not registered — `is_dir()` follows symlinks, and watching
-    // through one would observe directories outside the store.
-    if let Some(kimi_code_root) = providers::kimi_code::default_root() {
-        let sessions = kimi_code_root.join("sessions");
-        let is_real_dir = std::fs::symlink_metadata(&sessions)
-            .map(|meta| meta.file_type().is_dir())
-            .unwrap_or(false);
-        if is_real_dir {
-            paths.push(sessions);
-        }
-    }
-
-    // Pi / oh-my-pi: get_base_path() is already the sessions root.
-    if let Some(pi_base) = providers::pi::get_base_path() {
-        let sessions = PathBuf::from(pi_base);
-        if sessions.is_dir() {
-            paths.push(sessions);
-        }
-    }
-
-    if let Some(ompi_base) = providers::ompi::get_base_path() {
-        let sessions = PathBuf::from(ompi_base);
-        if sessions.is_dir() {
-            paths.push(sessions);
-        }
-    }
-
-    if let Some(opencode_base) = providers::opencode::get_base_path() {
-        let base = PathBuf::from(&opencode_base);
-        let storage = base.join("storage");
-        let session = storage.join("session");
-        let message = storage.join("message");
-        if session.is_dir() {
-            paths.push(session);
-        }
-        if message.is_dir() {
-            paths.push(message);
-        }
-        // Watch opencode.db for SQLite-based storage changes
-        let db_path = base.join("opencode.db");
-        if db_path.is_file() {
-            paths.push(base);
-        }
-    }
-
-    // Kilo Code keeps its OpenCode-core sessions in kilo.db (no file-backed
-    // session/message storage dirs), so watching the store root covers it.
-    // Symlinked roots/databases are not registered — `is_file()` follows
-    // symlinks, and watching through one would observe paths outside the
-    // store (same hardening as the Kimi Code block above).
-    if let Some(kilo_base) = providers::kilo::get_base_path() {
-        let base = PathBuf::from(&kilo_base);
-        let is_real = |path: &std::path::Path, check: fn(&std::fs::FileType) -> bool| {
-            std::fs::symlink_metadata(path)
-                .map(|meta| check(&meta.file_type()))
-                .unwrap_or(false)
-        };
-        if is_real(&base, std::fs::FileType::is_dir)
-            && is_real(
-                &base.join(providers::kilo::DB_FILE),
-                std::fs::FileType::is_file,
-            )
-        {
-            paths.push(base);
-        }
-    }
-
-    if let Some(codebuddy_base) = providers::codebuddy::get_base_path() {
-        let codebuddy_projects = PathBuf::from(codebuddy_base);
-        if codebuddy_projects.is_dir() {
-            paths.push(codebuddy_projects);
-        }
-    }
-
-    if let Some(cursor_agent_base) = providers::cursor_agent::get_base_path() {
-        let cursor_agent_projects = PathBuf::from(cursor_agent_base);
-        if cursor_agent_projects.is_dir() {
-            paths.push(cursor_agent_projects);
-        }
-    }
-
-    if let Some(continue_base) = providers::continue_dev::get_base_path() {
-        let continue_sessions = PathBuf::from(continue_base);
-        if continue_sessions.is_dir() {
-            paths.push(continue_sessions);
-        }
-    }
-
-    if let Some(pearai_base) = providers::pearai::get_base_path() {
-        let pearai_sessions = PathBuf::from(pearai_base);
-        if pearai_sessions.is_dir() {
-            paths.push(pearai_sessions);
-        }
-    }
-
-    if let Some(goose_base) = providers::goose::get_base_path() {
-        let goose_sessions = PathBuf::from(goose_base);
-        if goose_sessions.is_dir() {
-            paths.push(goose_sessions);
-        }
-    }
-
-    if let Some(llm_base) = providers::llm::get_base_path() {
-        let llm_dir = PathBuf::from(llm_base);
-        if llm_dir.is_dir() {
-            paths.push(llm_dir);
-        }
-    }
-
-    if let Some(amazon_q_base) = providers::amazon_q::get_base_path() {
-        let amazon_q_dir = PathBuf::from(amazon_q_base);
-        if amazon_q_dir.is_dir() {
-            paths.push(amazon_q_dir);
-        }
-    }
-
-    if let Some(oi_base) = providers::openinterpreter::get_base_path() {
-        for sub in ["sessions", "archived_sessions"] {
-            let dir = PathBuf::from(&oi_base).join(sub);
-            if dir.is_dir() {
-                paths.push(dir);
-            }
-        }
-    }
-
-    if let Some(qwen_base) = providers::qwen::get_base_path() {
-        let qwen_projects = PathBuf::from(qwen_base);
-        if qwen_projects.is_dir() {
-            paths.push(qwen_projects);
-        }
-    }
-
-    if let Some(zcode_base) = providers::zcode::get_base_path() {
-        let zcode_dir = PathBuf::from(zcode_base);
-        if zcode_dir.is_dir() {
-            paths.push(zcode_dir);
-        }
-    }
-
-    if let Some(zed_base) = providers::zed::get_base_path() {
-        let zed_dir = PathBuf::from(zed_base);
-        if zed_dir.is_dir() {
-            paths.push(zed_dir);
-        }
-    }
-
-    if let Some(oh_base) = providers::openhands::get_base_path() {
-        let oh_dir = PathBuf::from(oh_base);
-        if oh_dir.is_dir() {
-            paths.push(oh_dir);
-        }
-    }
-
-    if let Some(trae_base) = providers::trae::get_base_path() {
-        let trae_dir = PathBuf::from(trae_base);
-        if trae_dir.is_dir() {
-            paths.push(trae_dir);
-        }
-    }
-
-    if let Some(vibe_base) = providers::vibe::get_base_path() {
-        let vibe_sessions = PathBuf::from(vibe_base).join("logs/session");
-        if vibe_sessions.is_dir() {
-            paths.push(vibe_sessions);
-        }
-    }
-
-    if let Some(copilot_base) = providers::copilot_cli::get_base_path() {
-        let session_state = PathBuf::from(copilot_base).join("session-state");
-        if session_state.is_dir() {
-            paths.push(session_state);
-        }
-    }
-
-    for vscode_base in providers::vscode::get_base_paths() {
-        let ws_storage = vscode_base.join("workspaceStorage");
-        if ws_storage.is_dir() {
-            paths.push(ws_storage);
-        }
-    }
-
-    let mut seen = HashSet::new();
-    paths
-        .into_iter()
-        .filter(|p| seen.insert(p.clone()))
-        .collect::<Vec<_>>()
 }

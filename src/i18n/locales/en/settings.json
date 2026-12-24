@@ -540,6 +540,8 @@
   "settings.autoRefresh.enable": "Refresh automatically",
   "settings.autoRefresh.interval": "Refresh interval",
   "settings.autoRefresh.intervalDesc": "Between 1 and 1440 minutes. A refresh is skipped while another one is still running.",
+  "settings.autoRefresh.live": "Live refresh",
+  "settings.autoRefresh.liveDesc": "Watch the history folders and update the open session and its list as they change. Network locations and VS Code chats are not watched. Turn off if the app slows the computer down.",
   "settings.autoRefresh.minutes": "minutes",
   "settingsManager.errors.mcpSaveFailed": "Failed to update MCP servers: {{detail}}",
   "settingsManager.errors.folderSelectFailed": "Failed to open folder picker: {{detail}}",

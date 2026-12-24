@@ -28,6 +28,8 @@ type TestStore = WatcherSlice & {
   selectedSession: ClaudeSession | null;
   selectedProject: { path: string } | null;
   messages: unknown[];
+  isRefreshingAllConversations: boolean;
+  lastSessionLoad: { sessionPath: string; startedAt: number } | null;
   selectSession: ReturnType<typeof vi.fn>;
   selectProject: ReturnType<typeof vi.fn>;
   setError: ReturnType<typeof vi.fn>;
@@ -40,6 +42,8 @@ const createTestStore = () =>
     selectedSession,
     selectedProject: null,
     messages: [],
+    isRefreshingAllConversations: false,
+    lastSessionLoad: null,
     selectSession: vi.fn().mockResolvedValue(undefined),
     selectProject: vi.fn().mockResolvedValue(undefined),
     invalidateRecentEdits: vi.fn(),
@@ -193,6 +197,95 @@ describe("watcherSlice refresh coalescing", () => {
       type: AppErrorType.UNKNOWN,
       message: "Failed to refresh session: Error: load failed",
     });
+  });
+});
+
+describe("watcherSlice next to the full refresh", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-13T00:00:00Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const path = selectedSession.file_path;
+  const change = (store: ReturnType<typeof createTestStore>) =>
+    void store.getState().triggerSessionRefresh("/project", path);
+  const loadedNow = (store: ReturnType<typeof createTestStore>) =>
+    store.setState({ lastSessionLoad: { sessionPath: path, startedAt: Date.now() } });
+
+  it("does not reload again what the full refresh already read", async () => {
+    const store = createTestStore();
+    change(store);
+    await vi.advanceTimersByTimeAsync(500);
+    store.setState({ isRefreshingAllConversations: true });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(store.getState().selectSession).not.toHaveBeenCalled();
+
+    loadedNow(store);
+    store.setState({ isRefreshingAllConversations: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.getState().selectSession).not.toHaveBeenCalled();
+  });
+
+  it("reloads once for a change reported after the full refresh read the file", async () => {
+    const store = createTestStore();
+    store.setState({ isRefreshingAllConversations: true });
+    loadedNow(store);
+    await vi.advanceTimersByTimeAsync(100);
+    change(store);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(store.getState().selectSession).not.toHaveBeenCalled();
+
+    store.setState({ isRefreshingAllConversations: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.getState().selectSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the project list to a running full refresh", async () => {
+    const store = createTestStore();
+    store.setState({
+      selectedProject: { path: "/project" },
+      isRefreshingAllConversations: true,
+    });
+    change(store);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(store.getState().reloadProjectSessions).not.toHaveBeenCalled();
+
+    store.setState({ isRefreshingAllConversations: false });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads the list at most every 5 seconds while a session is written", async () => {
+    const store = createTestStore();
+    store.setState({ selectedProject: { path: "/project" } });
+    for (let i = 0; i < 20; i += 1) {
+      change(store);
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    // At 250ms and 5250ms; the change after that waits for its turn.
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(3);
+  });
+
+  it("retries at the end when the reader scrolled up during the reload", async () => {
+    const store = createTestStore();
+    store.setState({ messages: [{}] });
+    store.getState().selectSession.mockImplementationOnce(async () => {
+      // `selectSession` leaves the response out: no `lastSessionLoad`.
+      store.getState().setActiveSessionNearBottom(false);
+    });
+    change(store);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(store.getState().selectSession).toHaveBeenCalledTimes(1);
+
+    store.getState().setActiveSessionNearBottom(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(store.getState().selectSession).toHaveBeenCalledTimes(2);
   });
 });
 

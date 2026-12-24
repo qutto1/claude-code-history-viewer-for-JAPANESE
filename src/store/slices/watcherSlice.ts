@@ -42,6 +42,9 @@ const initialWatcherState: WatcherSliceState = {
 };
 
 const PROJECT_UPDATE_DEBOUNCE_MS = 250;
+/** A session being written reports a change about twice a second, and each list
+ *  reload reads the changed file again. */
+const PROJECT_UPDATE_MIN_INTERVAL_MS = 5000;
 const SESSION_REFRESH_QUIET_MS = 1500;
 const SESSION_REFRESH_MIN_INTERVAL_MS = 5000;
 
@@ -80,14 +83,47 @@ export const createWatcherSlice: StateCreator<
   const queuedSessionRefreshes = new Map<string, string>();
   const deferredSessionRefreshes = new Map<string, string>();
   const lastSessionRefreshAt = new Map<string, number>();
+  const lastProjectUpdateAt = new Map<string, number>();
+  /** When the open session's last change was reported. */
+  const lastSessionEventAt = new Map<string, number>();
+
+  /**
+   * Whether a load requested after the last reported change is on screen: the
+   * refresh button, the periodic refresh or a filter change can read the file
+   * while a watcher refresh waits, which then has nothing left to do.
+   */
+  const isChangeOnScreen = (sessionPath: string): boolean => {
+    const load = get().lastSessionLoad;
+    const eventAt = lastSessionEventAt.get(sessionPath);
+    return (
+      load?.sessionPath === sessionPath &&
+      eventAt !== undefined &&
+      load.startedAt > eventAt
+    );
+  };
 
   const scheduleProjectUpdated = (projectPath: string) => {
     if (projectUpdateTimers.has(projectPath)) {
       return;
     }
 
+    const elapsedSinceLastUpdate =
+      Date.now() - (lastProjectUpdateAt.get(projectPath) ?? 0);
+    const delay = Math.max(
+      PROJECT_UPDATE_DEBOUNCE_MS,
+      PROJECT_UPDATE_MIN_INTERVAL_MS - elapsedSinceLastUpdate
+    );
+
     const timer = setTimeout(() => {
       projectUpdateTimers.delete(projectPath);
+      if (get().isRefreshingAllConversations) {
+        // The full refresh reloads this list itself; reloading it here at the
+        // same time would only discard one of the two responses.
+        lastProjectUpdateAt.set(projectPath, Date.now());
+        scheduleProjectUpdated(projectPath);
+        return;
+      }
+      lastProjectUpdateAt.set(projectPath, Date.now());
       // Reload the project's session list (not just a timestamp) so that a
       // newly-created session file — e.g. a Claude Code auto-continuation —
       // shows up, and superseded-chain-predecessor filtering on the backend
@@ -95,7 +131,7 @@ export const createWatcherSlice: StateCreator<
       // no-op beyond marking the timestamp when `projectPath` isn't the
       // currently selected project, so this is safe to call unconditionally.
       void get().triggerProjectRefresh(projectPath);
-    }, PROJECT_UPDATE_DEBOUNCE_MS);
+    }, delay);
 
     projectUpdateTimers.set(projectPath, timer);
   };
@@ -115,14 +151,30 @@ export const createWatcherSlice: StateCreator<
     });
   };
 
+  const armQuietTimer = (sessionPath: string, delay: number) => {
+    const quietTimer = setTimeout(() => {
+      void flushSessionRefresh(sessionPath);
+    }, delay);
+    sessionRefreshTimers.set(sessionPath, quietTimer);
+  };
+
   const flushSessionRefresh = async (sessionPath: string) => {
     clearSessionRefreshTimers(sessionPath);
     const queuedProjectPath = queuedSessionRefreshes.get(sessionPath);
     if (!queuedProjectPath) {
       return;
     }
+    if (get().isRefreshingAllConversations) {
+      // The full refresh reloads the open session too. Decide after it whether
+      // anything is left to read.
+      armQuietTimer(sessionPath, SESSION_REFRESH_QUIET_MS);
+      return;
+    }
 
     queuedSessionRefreshes.delete(sessionPath);
+    if (isChangeOnScreen(sessionPath)) {
+      return;
+    }
     try {
       await runSessionRefresh(queuedProjectPath, sessionPath);
     } catch (error) {
@@ -161,16 +213,7 @@ export const createWatcherSlice: StateCreator<
       SESSION_REFRESH_MIN_INTERVAL_MS - elapsedSinceLastRefresh
     );
 
-    const quietTimer = setTimeout(() => {
-      void (async () => {
-        try {
-          await flushSessionRefresh(sessionPath);
-        } catch (error) {
-          reportRefreshError(error);
-        }
-      })();
-    }, delay);
-    sessionRefreshTimers.set(sessionPath, quietTimer);
+    armQuietTimer(sessionPath, delay);
 
     return Promise.resolve();
   };
@@ -199,7 +242,15 @@ export const createWatcherSlice: StateCreator<
       lastSessionRefreshAt.set(sessionPath, Date.now());
       sessionRefreshInFlight.delete(sessionPath);
 
-      const queuedProjectPath = queuedSessionRefreshes.get(sessionPath);
+      const queuedProjectPath =
+        queuedSessionRefreshes.get(sessionPath) ??
+        // Scrolled up while the reload was in flight, so it was not applied
+        // (`selectSession`): keep it for when the reader is back at the end.
+        (get().messages.length > 0 &&
+        !get().activeSessionNearBottom &&
+        !isChangeOnScreen(sessionPath)
+          ? projectPath
+          : undefined);
       queuedSessionRefreshes.delete(sessionPath);
       if (
         queuedProjectPath &&
@@ -289,9 +340,13 @@ export const createWatcherSlice: StateCreator<
 
     triggerSessionRefresh: async (projectPath, sessionPath) => {
       const { selectedProject, selectedSession } = get();
+      const changedSession = resolveWildcard(sessionPath, selectedSession?.file_path);
+      if (changedSession === selectedSession?.file_path) {
+        lastSessionEventAt.set(changedSession, Date.now());
+      }
       return scheduleSessionRefresh(
         resolveWildcard(projectPath, selectedProject?.path),
-        resolveWildcard(sessionPath, selectedSession?.file_path)
+        changedSession
       );
     },
   };

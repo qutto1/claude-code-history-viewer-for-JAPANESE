@@ -409,6 +409,29 @@ describe("messageSlice — chat-style pagination", () => {
     expect(store.getState().messageUpdateKind).toBe("replace");
   });
 
+  it("leaves the window alone when the reader scrolls up during a watcher reload", async () => {
+    const store = createTestStore();
+    installBackend(makeBackend(500));
+    await store.getState().selectSession(makeSession());
+    const before = store.getState();
+    expect(before.lastSessionLoad?.sessionPath).toBe(makeSession().file_path);
+
+    const page = deferNextPage();
+    const reload = store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    store.setState({ activeSessionNearBottom: false });
+    page.release(makeBackend(502).page({ offset: 0, limit: MESSAGE_PAGE_SIZE }));
+    await reload;
+    expect(store.getState().messages).toBe(before.messages);
+    expect(store.getState().pagination).toEqual(before.pagination);
+    // Not on screen, so the watcher slice knows to ask again.
+    expect(store.getState().lastSessionLoad).toBe(before.lastSessionLoad);
+
+    store.setState({ activeSessionNearBottom: true });
+    installBackend(makeBackend(502));
+    await store.getState().selectSession(makeSession(), { reloadReason: "watcher" });
+    expect(store.getState().messages.at(-1)?.uuid).toBe("uuid-502");
+  });
+
   it("rejects a stale older-page response after a newer tail refresh", async () => {
     const store = createTestStore();
     installBackend(makeBackend(500));

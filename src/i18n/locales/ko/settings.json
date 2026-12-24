@@ -540,6 +540,8 @@
   "settings.autoRefresh.enable": "자동으로 새로고침",
   "settings.autoRefresh.interval": "새로고침 간격",
   "settings.autoRefresh.intervalDesc": "1~1440분 사이로 지정합니다. 이전 새로고침이 진행 중이면 건너뜁니다.",
+  "settings.autoRefresh.live": "실시간 새로고침",
+  "settings.autoRefresh.liveDesc": "기록 폴더를 감시하여 열려 있는 세션과 목록의 변경 사항을 바로 반영합니다. 네트워크 위치와 VS Code 채팅은 감시하지 않습니다. 앱 때문에 컴퓨터가 느려지면 끄세요.",
   "settings.autoRefresh.minutes": "분",
   "settingsManager.errors.mcpSaveFailed": "MCP 서버를 업데이트하지 못했습니다: {{detail}}",
   "settingsManager.errors.folderSelectFailed": "폴더 선택 창을 열지 못했습니다: {{detail}}",

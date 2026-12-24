@@ -540,6 +540,8 @@
   "settings.autoRefresh.enable": "自動重新整理",
   "settings.autoRefresh.interval": "重新整理間隔",
   "settings.autoRefresh.intervalDesc": "可設定 1 到 1440 分鐘。若上一次重新整理仍在進行，則略過本次。",
+  "settings.autoRefresh.live": "即時重新整理",
+  "settings.autoRefresh.liveDesc": "監看歷史記錄資料夾，並即時更新開啟的工作階段及其清單。不監看網路位置和 VS Code 聊天。如果應用程式使電腦變慢，請將其關閉。",
   "settings.autoRefresh.minutes": "分鐘",
   "settingsManager.errors.mcpSaveFailed": "更新 MCP 伺服器失敗：{{detail}}",
   "settingsManager.errors.folderSelectFailed": "無法開啟資料夾選擇器：{{detail}}",

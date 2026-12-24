@@ -540,6 +540,8 @@
   "settings.autoRefresh.enable": "自動的に更新する",
   "settings.autoRefresh.interval": "更新間隔",
   "settings.autoRefresh.intervalDesc": "1〜1440分の範囲で指定します。前回の更新が実行中の場合はスキップされます。",
+  "settings.autoRefresh.live": "リアルタイム更新",
+  "settings.autoRefresh.liveDesc": "履歴フォルダーを監視し、開いているセッションと一覧の変更をすぐに反映します。ネットワーク上の場所と VS Code のチャットは監視しません。アプリでコンピューターが重くなる場合はオフにしてください。",
   "settings.autoRefresh.minutes": "分",
   "settingsManager.errors.mcpSaveFailed": "MCP サーバーの更新に失敗しました: {{detail}}",
   "settingsManager.errors.folderSelectFailed": "フォルダー選択ダイアログを開けませんでした: {{detail}}",
