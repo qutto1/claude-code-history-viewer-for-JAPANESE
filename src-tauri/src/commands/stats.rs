@@ -1101,7 +1101,8 @@ const MODEL_USAGE_KEY_SEPARATOR: char = '\u{1f}';
 fn normalize_service_tier(service_tier: Option<&str>) -> Option<String> {
     service_tier
         .map(str::trim)
-        .filter(|tier| !tier.is_empty())
+        // Standard is what a request without a tier gets: one row, one price.
+        .filter(|tier| !tier.is_empty() && !tier.eq_ignore_ascii_case("standard"))
         .map(|tier| match tier.to_ascii_lowercase().as_str() {
             // OpenAI renamed Priority to Fast while keeping the old API value
             // accepted for compatibility. Normalize both to one display row.
@@ -1154,6 +1155,7 @@ fn context_tier_min_tokens(model_name: &str, context_tokens: u64) -> u64 {
         "gpt-6.1-terra",
         "gpt-6.2-sol",
         "gpt-6.2-astra",
+        "gpt-daybreak-blue-latest",
     ]
     .into_iter()
     .any(matches_model)
@@ -5483,22 +5485,30 @@ pub async fn get_global_stats_summary(
     };
 
     if providers_to_include.contains(&StatsProvider::Claude) {
+        // The main folder can be registered as a custom directory too
+        // (`CLAUDE_CONFIG_DIR` is registered on its own): count it once.
+        let mut counted_roots: HashSet<PathBuf> = HashSet::new();
         // Empty is the default root, never a path relative to the working
         // directory (#693).
         if let Some(base) = crate::providers::claude::base_path_or_default(&claude_path) {
-            collect_claude_base(
-                &base.join("projects"),
-                &mut session_files,
-                &mut project_names,
-            );
+            let projects_path = base.join("projects");
+            counted_roots.extend(projects_path.canonicalize());
+            collect_claude_base(&projects_path, &mut session_files, &mut project_names);
         }
 
         if let Some(ref custom_paths) = custom_claude_paths {
             for custom in custom_paths {
                 let base = PathBuf::from(&custom.path);
-                if let Err(e) = crate::utils::validate_custom_claude_path(&base) {
-                    log::warn!("Skipping invalid custom Claude path for global stats: {e}");
-                    continue;
+                match crate::utils::validate_custom_claude_path(&base) {
+                    Ok(canonical) => {
+                        if !counted_roots.insert(canonical) {
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Skipping invalid custom Claude path for global stats: {e}");
+                        continue;
+                    }
                 }
                 collect_claude_base(
                     &base.join("projects"),
@@ -8415,6 +8425,32 @@ mod tests {
     }
 
     #[tokio::test]
+    /// The main folder registered as a custom directory too is counted once.
+    async fn test_global_summary_counts_a_twice_registered_folder_once() {
+        let dir = TempDir::new().expect("tempdir");
+        write_claude_session(dir.path(), "proj", 10, 1);
+        let path = dir.path().to_string_lossy().to_string();
+        let custom = |path: &str| crate::commands::multi_provider::CustomClaudePathParam {
+            path: path.to_string(),
+            label: None,
+        };
+
+        let summary = get_global_stats_summary(
+            path.clone(),
+            Some(vec!["claude".to_string()]),
+            Some("billing_total".to_string()),
+            None,
+            None,
+            Some(vec![custom(&path), custom(&format!("{path}/"))]),
+        )
+        .await
+        .expect("failed to get global summary");
+        assert_eq!(summary.total_projects, 1);
+        assert_eq!(summary.total_sessions, 1);
+        assert_eq!(summary.total_tokens, 11);
+    }
+
+    #[tokio::test]
     /// An invalid custom Claude path (no projects/ dir) is skipped, not fatal.
     async fn test_global_summary_skips_invalid_custom_claude_path() {
         let default_dir = TempDir::new().expect("default tempdir");
@@ -9665,6 +9701,37 @@ mod tests {
         assert_eq!(stats_provider_id(StatsProvider::Pi), "pi");
         assert_eq!(stats_provider_id(StatsProvider::Gemini), "gemini");
         assert_eq!(stats_provider_id(StatsProvider::Claude), "claude");
+    }
+
+    /// Every model the price table gives a long-context price needs a threshold
+    /// here, or its long requests are priced as short ones.
+    #[test]
+    fn every_context_tier_of_the_price_table_has_a_threshold() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/data/model-pricing.json")).unwrap();
+        let missing: Vec<&String> = table["models"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(model, entry)| {
+                let earlier = entry["earlierRates"].as_array().into_iter().flatten();
+                std::iter::once(*entry)
+                    .chain(earlier)
+                    .any(|rates| rates.get("contextTiers").is_some())
+                    && context_tier_min_tokens(model, u64::MAX) == 0
+            })
+            .map(|(model, _)| model)
+            .collect();
+        assert_eq!(missing, Vec::<&String>::new());
+    }
+
+    #[test]
+    fn requests_of_the_standard_tier_and_of_no_tier_share_a_row() {
+        let untiered = model_usage_key("claude-opus-4-7", None);
+        for tier in ["standard", " Standard "] {
+            assert_eq!(model_usage_key("claude-opus-4-7", Some(tier)), untiered);
+        }
+        assert_ne!(model_usage_key("claude-opus-4-7", Some("batch")), untiered);
     }
 
     #[test]
