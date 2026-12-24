@@ -6,7 +6,7 @@
 
 import type { StateCreator } from "zustand";
 import type { FullAppStore } from "./types";
-import { AppErrorType } from "../../types";
+import { notifyRefreshFailed } from "../../utils/refreshFailure";
 
 // ============================================================================
 // State Interface
@@ -20,6 +20,8 @@ export interface WatcherSliceState {
 
 export interface WatcherSliceActions {
   setWatcherEnabled: (enabled: boolean) => void;
+  /** Drop the refreshes still waiting; a read already running finishes. */
+  cancelPendingWatcherRefreshes: () => void;
   markProjectUpdated: (projectPath: string) => void;
   triggerProjectRefresh: (projectPath: string) => Promise<void>;
   triggerSessionRefresh: (
@@ -43,7 +45,8 @@ const initialWatcherState: WatcherSliceState = {
 
 const PROJECT_UPDATE_DEBOUNCE_MS = 250;
 /** A session being written reports a change about twice a second, and each list
- *  reload reads the changed file again. */
+ *  reload reads the changed file again. Counted from the end of a reload: a
+ *  large project's can take longer than this. */
 const PROJECT_UPDATE_MIN_INTERVAL_MS = 5000;
 const SESSION_REFRESH_QUIET_MS = 1500;
 const SESSION_REFRESH_MIN_INTERVAL_MS = 5000;
@@ -84,6 +87,11 @@ export const createWatcherSlice: StateCreator<
   const deferredSessionRefreshes = new Map<string, string>();
   const lastSessionRefreshAt = new Map<string, number>();
   const lastProjectUpdateAt = new Map<string, number>();
+  const projectUpdatesInFlight = new Set<string>();
+  /** Projects that changed while their list was being reloaded. */
+  const queuedProjectUpdates = new Set<string>();
+  /** Raised by a cancel, so that work it interrupted does not queue more. */
+  let watchGeneration = 0;
   /** When the open session's last change was reported. */
   const lastSessionEventAt = new Map<string, number>();
 
@@ -102,8 +110,53 @@ export const createWatcherSlice: StateCreator<
     );
   };
 
+  const cancelPendingWatcherRefreshes = () => {
+    watchGeneration += 1;
+    projectUpdateTimers.forEach((timer) => clearTimeout(timer));
+    projectUpdateTimers.clear();
+    queuedProjectUpdates.clear();
+    sessionRefreshTimers.forEach((timer) => clearTimeout(timer));
+    sessionRefreshTimers.clear();
+    queuedSessionRefreshes.clear();
+    deferredSessionRefreshes.clear();
+  };
+
+  /** Another load of this list is running that a reload would discard, or that
+   *  reloads the list itself. */
+  const isProjectListBusy = (projectPath: string): boolean => {
+    const state = get();
+    return (
+      state.isRefreshingAllConversations ||
+      (state.isLoadingMoreSessions &&
+        state.selectedProject?.path === projectPath)
+    );
+  };
+
+  const runProjectUpdate = async (projectPath: string) => {
+    projectUpdatesInFlight.add(projectPath);
+    try {
+      // Reload the project's session list (not just a timestamp) so that a
+      // newly-created session file — e.g. a Claude Code auto-continuation —
+      // shows up, and superseded-chain-predecessor filtering on the backend
+      // re-runs with the new file present. `triggerProjectRefresh` is a
+      // no-op beyond marking the timestamp when `projectPath` isn't the
+      // currently selected project, so this is safe to call unconditionally.
+      await get().triggerProjectRefresh(projectPath);
+    } finally {
+      projectUpdatesInFlight.delete(projectPath);
+      lastProjectUpdateAt.set(projectPath, Date.now());
+      if (queuedProjectUpdates.delete(projectPath)) {
+        scheduleProjectUpdated(projectPath);
+      }
+    }
+  };
+
   const scheduleProjectUpdated = (projectPath: string) => {
     if (projectUpdateTimers.has(projectPath)) {
+      return;
+    }
+    if (projectUpdatesInFlight.has(projectPath)) {
+      queuedProjectUpdates.add(projectPath);
       return;
     }
 
@@ -116,21 +169,12 @@ export const createWatcherSlice: StateCreator<
 
     const timer = setTimeout(() => {
       projectUpdateTimers.delete(projectPath);
-      if (get().isRefreshingAllConversations) {
-        // The full refresh reloads this list itself; reloading it here at the
-        // same time would only discard one of the two responses.
+      if (isProjectListBusy(projectPath)) {
         lastProjectUpdateAt.set(projectPath, Date.now());
         scheduleProjectUpdated(projectPath);
         return;
       }
-      lastProjectUpdateAt.set(projectPath, Date.now());
-      // Reload the project's session list (not just a timestamp) so that a
-      // newly-created session file — e.g. a Claude Code auto-continuation —
-      // shows up, and superseded-chain-predecessor filtering on the backend
-      // re-runs with the new file present. `triggerProjectRefresh` is a
-      // no-op beyond marking the timestamp when `projectPath` isn't the
-      // currently selected project, so this is safe to call unconditionally.
-      void get().triggerProjectRefresh(projectPath);
+      void runProjectUpdate(projectPath);
     }, delay);
 
     projectUpdateTimers.set(projectPath, timer);
@@ -144,11 +188,11 @@ export const createWatcherSlice: StateCreator<
     }
   };
 
-  const reportRefreshError = (error: unknown) => {
-    get().setError({
-      type: AppErrorType.UNKNOWN,
-      message: `Failed to refresh session: ${String(error)}`,
-    });
+  /** Only while the session it was for is still open. */
+  const reportRefreshError = (sessionPath: string, error: unknown) => {
+    if (get().selectedSession?.file_path === sessionPath) {
+      notifyRefreshFailed(error);
+    }
   };
 
   const armQuietTimer = (sessionPath: string, delay: number) => {
@@ -178,7 +222,7 @@ export const createWatcherSlice: StateCreator<
     try {
       await runSessionRefresh(queuedProjectPath, sessionPath);
     } catch (error) {
-      reportRefreshError(error);
+      reportRefreshError(sessionPath, error);
     }
   };
 
@@ -233,11 +277,12 @@ export const createWatcherSlice: StateCreator<
     }
 
     sessionRefreshInFlight.add(sessionPath);
+    const generation = watchGeneration;
 
     try {
       await get().selectSession(selectedSession, { reloadReason: "watcher" });
     } catch (error) {
-      reportRefreshError(error);
+      reportRefreshError(sessionPath, error);
     } finally {
       lastSessionRefreshAt.set(sessionPath, Date.now());
       sessionRefreshInFlight.delete(sessionPath);
@@ -246,7 +291,8 @@ export const createWatcherSlice: StateCreator<
         queuedSessionRefreshes.get(sessionPath) ??
         // Scrolled up while the reload was in flight, so it was not applied
         // (`selectSession`): keep it for when the reader is back at the end.
-        (get().messages.length > 0 &&
+        (generation === watchGeneration &&
+        get().messages.length > 0 &&
         !get().activeSessionNearBottom &&
         !isChangeOnScreen(sessionPath)
           ? projectPath
@@ -264,7 +310,12 @@ export const createWatcherSlice: StateCreator<
   return {
     ...initialWatcherState,
 
-    setWatcherEnabled: (enabled) => set({ watcherEnabled: enabled }),
+    cancelPendingWatcherRefreshes,
+
+    setWatcherEnabled: (enabled) => {
+      if (!enabled) cancelPendingWatcherRefreshes();
+      set({ watcherEnabled: enabled });
+    },
 
     setActiveSessionNearBottom: (nearBottom) => {
       if (get().activeSessionNearBottom === nearBottom) {
@@ -325,13 +376,12 @@ export const createWatcherSlice: StateCreator<
         // different project" — so every write to an open session's JSONL
         // dropped the app to the empty state (#508).
         if (selectedProject && selectedProject.path === projectPath) {
-          await reloadProjectSessions(selectedProject);
+          await reloadProjectSessions(selectedProject, { background: true });
         }
       } catch (error) {
-        get().setError({
-          type: AppErrorType.UNKNOWN,
-          message: `Failed to refresh project: ${String(error)}`,
-        });
+        if (get().selectedProject?.path === projectPath) {
+          notifyRefreshFailed(error);
+        }
       } finally {
         // Always mark as updated regardless of success/failure
         get().markProjectUpdated(projectPath);
@@ -344,8 +394,12 @@ export const createWatcherSlice: StateCreator<
       if (changedSession === selectedSession?.file_path) {
         lastSessionEventAt.set(changedSession, Date.now());
       }
+      // The open session belongs to the selected project, whatever key the
+      // event carries: Codex and Copilot CLI files do not tell their project.
       return scheduleSessionRefresh(
-        resolveWildcard(projectPath, selectedProject?.path),
+        selectedProject && sessionPath === selectedSession?.file_path
+          ? selectedProject.path
+          : resolveWildcard(projectPath, selectedProject?.path),
         changedSession
       );
     },

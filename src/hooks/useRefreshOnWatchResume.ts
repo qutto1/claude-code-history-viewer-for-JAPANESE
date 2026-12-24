@@ -10,13 +10,18 @@ import { useAppStore } from "@/store/useAppStore";
  * the same path a watcher event takes (`triggerSessionRefresh`: its quiet
  * delay, and its deferral while the reader is scrolled up). Each window runs
  * this for its own selection, since the setting is shared.
+ *
+ * When watching stops, the refreshes still waiting are dropped: one deferred
+ * while the reader was scrolled up would otherwise run after the switch to off.
  */
 export function useRefreshOnWatchResume(watching: boolean): void {
   const wasWatching = useRef(watching);
 
   useEffect(() => {
     const resumed = watching && !wasWatching.current;
+    const stopped = !watching && wasWatching.current;
     wasWatching.current = watching;
+    if (stopped) useAppStore.getState().cancelPendingWatcherRefreshes();
     if (!resumed) return;
     const { selectedProject, selectedSession, triggerSessionRefresh } = useAppStore.getState();
     if (!selectedProject || !selectedSession) return;

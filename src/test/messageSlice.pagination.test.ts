@@ -583,3 +583,25 @@ describe("messageSlice — chat-style pagination", () => {
     ).toHaveLength(0);
   });
 });
+
+describe("a failed watcher reload", () => {
+  it("is a notification; the open messages stay and no error screen is raised", async () => {
+    const store = createTestStore();
+    const session = makeSession();
+    const messages = [makeMessage("m1")];
+    store.setState({ selectedSession: session, messages });
+    mockToastError.mockClear();
+    mockApi.mockReset();
+    mockApi.mockRejectedValue("Failed to open session file");
+
+    await store.getState().selectSession(session, { reloadReason: "watcher" });
+
+    expect(store.getState().setError).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(store.getState().messages).toEqual(messages);
+
+    // The same failure of something the user asked for is still an error.
+    await store.getState().selectSession(session);
+    expect(store.getState().setError).toHaveBeenCalledTimes(1);
+  });
+});

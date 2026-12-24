@@ -2,7 +2,7 @@
  * Turning live refresh back on (#828) refreshes the open session once,
  * through the watcher's own refresh, and only on that transition.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 import type { ClaudeProject, ClaudeSession } from "@/types";
 import { useAppStore } from "@/store/useAppStore";
@@ -54,5 +54,29 @@ describe("useRefreshOnWatchResume", () => {
     const { rerender } = renderWatching(false);
     rerender({ on: true });
     expect(triggerSessionRefresh).not.toHaveBeenCalled();
+  });
+});
+
+describe("turning live refresh off", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("drops the refresh deferred while the reader was scrolled up", async () => {
+    const selectSession = vi.fn(async () => {});
+    useAppStore.setState({
+      triggerSessionRefresh: pristine.triggerSessionRefresh,
+      reloadProjectSessions: vi.fn(async () => {}),
+      selectSession,
+      messages: [{}] as unknown as ReturnType<typeof useAppStore.getState>["messages"],
+      activeSessionNearBottom: false,
+    });
+    const { rerender } = renderWatching(true);
+    void useAppStore.getState().triggerSessionRefresh(PROJECT.path, SESSION.file_path);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    rerender({ on: false });
+    useAppStore.getState().setActiveSessionNearBottom(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(selectSession).not.toHaveBeenCalled();
   });
 });

@@ -24,6 +24,7 @@
   "error.emailTemplate.whatWereDoing": "- 發生錯誤時您在進行什麼操作？",
   "error.errorInfo": "錯誤資訊",
   "error.loadBoard": "載入面板失敗",
+  "error.refreshFailed": "自動重新整理失敗: {{detail}}",
   "error.reportDescription": "如果此錯誤重複發生，請發送電子郵件至以下地址回報：",
   "error.reportError": "回報錯誤",
   "error.restartApp": "重新啟動應用程式",

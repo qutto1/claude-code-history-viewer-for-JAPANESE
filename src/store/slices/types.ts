@@ -254,7 +254,10 @@ export interface AppStoreActions {
   scanProjects: () => Promise<void>;
   refreshAllConversations: () => Promise<void>;
   selectProject: (project: ClaudeProject) => Promise<void>;
-  reloadProjectSessions: (project: ClaudeProject) => Promise<void>;
+  reloadProjectSessions: (
+    project: ClaudeProject,
+    options?: { background?: boolean }
+  ) => Promise<void>;
   loadMoreSessions: () => Promise<void>;
   ensureProjectSessionsLoaded: (project: ClaudeProject) => Promise<void>;
   loadMoreSessionsForProject: (project: ClaudeProject) => Promise<void>;
@@ -422,6 +425,7 @@ export interface AppStoreActions {
 
   // Watcher actions
   setWatcherEnabled: (enabled: boolean) => void;
+  cancelPendingWatcherRefreshes: () => void;
   markProjectUpdated: (projectPath: string) => void;
   triggerProjectRefresh: (projectPath: string) => Promise<void>;
   triggerSessionRefresh: (projectPath: string, sessionPath: string) => Promise<void>;

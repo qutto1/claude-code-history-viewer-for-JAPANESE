@@ -27,6 +27,7 @@ import {
 } from "../../utils/providers";
 import { INITIAL_PAGINATION } from "./messageSlice";
 import { nextRequestId, getRequestId } from "../../utils/requestId";
+import { notifyRefreshFailed } from "../../utils/refreshFailure";
 import {
   type WebUINavigationOptions,
   writeWebUIDeepLink,
@@ -89,7 +90,10 @@ export interface ProjectSliceActions {
   scanProjects: () => Promise<void>;
   refreshAllConversations: () => Promise<void>;
   selectProject: (project: ClaudeProject) => Promise<void>;
-  reloadProjectSessions: (project: ClaudeProject) => Promise<void>;
+  reloadProjectSessions: (
+    project: ClaudeProject,
+    options?: { background?: boolean }
+  ) => Promise<void>;
   loadMoreSessions: () => Promise<void>;
   /** Load the first page for a project expanded in the tree, if not cached. */
   ensureProjectSessionsLoaded: (project: ClaudeProject) => Promise<void>;
@@ -143,6 +147,37 @@ const dedupeSessionsById = (sessions: ClaudeSession[]): ClaudeSession[] => {
     deduped.push(session);
   }
   return deduped;
+};
+
+/**
+ * A reload that replaces the whole list (another project, another filter) is on
+ * its way. A background reload that overtakes it discards its response, so it
+ * has to replace the list too.
+ */
+let isListReplacementPending = false;
+
+/**
+ * The rows a list extended with "load more" keeps below its reloaded first
+ * page. The list is ordered by recency, so a row missing from the page was
+ * either pushed below it by newer rows, or is gone (deleted, or superseded by
+ * its continuation). Rows do not overtake each other without a new message, so
+ * a missing row that stood above one still on the page is gone.
+ */
+const rowsBelowReloadedPage = (
+  loaded: ClaudeSession[],
+  page: ClaudeSession[]
+): ClaudeSession[] => {
+  const onPage = new Map(page.map((session) => [session.session_id, session]));
+  let lastUnmoved = -1;
+  loaded.slice(0, page.length).forEach((session, index) => {
+    const fresh = onPage.get(session.session_id);
+    if (fresh && fresh.last_message_time === session.last_message_time) {
+      lastUnmoved = index;
+    }
+  });
+  return loaded.filter(
+    (session, index) => index > lastUnmoved && !onPage.has(session.session_id)
+  );
 };
 
 /**
@@ -747,9 +782,14 @@ export const createProjectSlice: StateCreator<
    * in the page is looked up on its own (absence from page 1 is not deletion):
    * if it still exists it is appended to the list, otherwise it is left for
    * the caller to handle (`refreshAllConversations` clears it).
+   *
+   * `background` (the file watcher) is a reload nobody asked for: rows loaded
+   * with "load more" stay below the new first page instead of the list falling
+   * back to that page, and a failure is a notification, not the error screen.
    */
-  reloadProjectSessions: async (project: ClaudeProject) => {
+  reloadProjectSessions: async (project: ClaudeProject, options) => {
     const requestId = nextRequestId("selectProject");
+    if (!options?.background) isListReplacementPending = true;
     set((state) => ({
       selectedProject: project,
       // The rows already on screen stay until the new page arrives. Blanking
@@ -796,16 +836,42 @@ export const createProjectSlice: StateCreator<
         return;
       }
 
+      // Read here, after the last await: "load more" may have finished while
+      // the page was on its way. When the page is the whole list there is
+      // nothing to keep.
+      const loaded = get();
+      const keepsLoadedRows =
+        !isListReplacementPending &&
+        page.hasMore &&
+        loaded.sessionsOffset > page.nextOffset;
+      const loadedRows = keepsLoadedRows
+        ? rowsBelowReloadedPage(loaded.sessions, page.sessions).map((session) =>
+            session.file_path === refreshed?.file_path ? refreshed : session
+          )
+        : [];
+      // Sessions added since move the rest down by as many. When sessions also
+      // disappeared this falls short, and the next "load more" overlaps (it
+      // dedupes) instead of skipping rows.
+      const nextOffset = keepsLoadedRows
+        ? Math.max(
+            page.nextOffset,
+            loaded.sessionsOffset + page.total - loaded.sessionsTotal
+          )
+        : page.nextOffset;
+      const hasMore = keepsLoadedRows ? loaded.hasMoreSessions : page.hasMore;
+
       // A session found beyond page 1 is appended so the open session stays
       // visible; `loadMoreSessions` dedupes it when its own page arrives.
-      const nextSessions = dedupeSessionsById(
-        refreshed ? [...page.sessions, refreshed] : page.sessions
-      );
+      const nextSessions = dedupeSessionsById([
+        ...page.sessions,
+        ...loadedRows,
+        ...(refreshed ? [refreshed] : []),
+      ]);
       set((state) => ({
         sessions: nextSessions,
         sessionsTotal: page.total,
-        sessionsOffset: page.nextOffset,
-        hasMoreSessions: page.hasMore,
+        sessionsOffset: nextOffset,
+        hasMoreSessions: hasMore,
         // Mirror into the per-project cache so the row keeps its sessions when
         // the user selects a different project without collapsing this one.
         sessionsByProject: {
@@ -813,8 +879,8 @@ export const createProjectSlice: StateCreator<
           [project.path]: {
             sessions: nextSessions,
             total: page.total,
-            offset: page.nextOffset,
-            hasMore: page.hasMore,
+            offset: nextOffset,
+            hasMore,
             isLoading: false,
             isLoadingMore: false,
           },
@@ -839,9 +905,14 @@ export const createProjectSlice: StateCreator<
         return;
       }
       console.error("Failed to load project sessions:", error);
-      set({ error: { type: AppErrorType.UNKNOWN, message: String(error) } });
+      if (options?.background) {
+        notifyRefreshFailed(error);
+      } else {
+        set({ error: { type: AppErrorType.UNKNOWN, message: String(error) } });
+      }
     } finally {
       if (requestId === getRequestId("selectProject")) {
+        isListReplacementPending = false;
         set({ isLoadingSessions: false });
       }
     }

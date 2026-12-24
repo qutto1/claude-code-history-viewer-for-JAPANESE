@@ -24,6 +24,7 @@
   "error.emailTemplate.whatWereDoing": "- What were you doing when the error occurred?",
   "error.errorInfo": "Error Information",
   "error.loadBoard": "Failed to load board",
+  "error.refreshFailed": "Automatic refresh failed: {{detail}}",
   "error.reportDescription": "If this error occurs repeatedly, please report it to the email below:",
   "error.reportError": "Report Error",
   "error.restartApp": "Restart App",

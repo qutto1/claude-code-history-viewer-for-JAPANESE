@@ -11,6 +11,7 @@
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { create } from "zustand";
+import { toast } from "sonner";
 import { api } from "../services/api";
 import { createWatcherSlice } from "../store/slices/watcherSlice";
 import { createProjectSlice } from "../store/slices/projectSlice";
@@ -60,6 +61,7 @@ const createStore = () =>
     // before the session half of the refresh ever runs, which would leave the
     // 1500ms restore path untested while the assertions still passed.
     messages: [],
+    parentSessionStack: [],
     activeSessionNearBottom: true,
     analytics: { currentView: "messages", recentEdits: null, recentEditsGeneration: 0 },
     selectSession: vi.fn().mockResolvedValue(undefined),
@@ -225,5 +227,100 @@ describe("#508 a watcher reload must not blank the session list", () => {
 
     release();
     await pending;
+  });
+});
+
+/**
+ * A list extended with "load more" fell back to its first 250 rows on every
+ * write, because the reload replaces it with page 1.
+ */
+describe("a watcher reload keeps the rows loaded with 'load more'", () => {
+  const at = (second: number) => new Date(Date.UTC(2026, 7, 19, 0, 0, second)).toISOString();
+  const row = (id: number, second: number): ClaudeSession => ({
+    ...SESSION,
+    session_id: `s${id}`,
+    actual_session_id: `s${id}`,
+    file_path: `${PROJECT.path}/s${id}.jsonl`,
+    last_message_time: at(second),
+  });
+  /** What the backend lists, newest first; `s<n>` starts n-th from the end. */
+  let disk: ClaudeSession[];
+  const ids = (rows: ClaudeSession[]) => rows.map((session) => session.session_id);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockedApi.mockReset();
+    disk = Array.from({ length: 900 }, (_, i) => row(900 - i, 900 - i));
+    mockedApi.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command !== "load_provider_sessions_page") return null;
+      const offset = args?.offset as number;
+      const end = Math.min(offset + (args?.limit as number), disk.length);
+      return {
+        sessions: disk.slice(offset, end),
+        total: disk.length,
+        nextOffset: end,
+        hasMore: end < disk.length,
+      };
+    });
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const extendedList = async () => {
+    const store = createStore();
+    await store.getState().selectProject(PROJECT);
+    await store.getState().loadMoreSessions();
+    await store.getState().loadMoreSessions();
+    expect(store.getState().sessions).toHaveLength(750);
+    return store;
+  };
+  const write = async (store: ReturnType<typeof createStore>) => {
+    void store.getState().triggerSessionRefresh(PROJECT.path, disk[0]!.file_path);
+    await vi.advanceTimersByTimeAsync(5000);
+  };
+
+  it("adds new and resumed sessions on top and loses no row", async () => {
+    const store = await extendedList();
+    const resumed = disk.find((session) => session.session_id === "s400")!;
+    disk = [
+      row(1001, 1001),
+      { ...resumed, last_message_time: at(1000) },
+      ...disk.filter((session) => session !== resumed),
+    ];
+    await write(store);
+
+    expect(ids(store.getState().sessions)).toEqual(ids(disk.slice(0, 751)));
+    expect(store.getState().hasMoreSessions).toBe(true);
+    expect(store.getState().sessionsByProject[PROJECT.path]?.sessions).toHaveLength(751);
+
+    await store.getState().loadMoreSessions();
+    expect(ids(store.getState().sessions)).toEqual(ids(disk));
+  });
+
+  it("drops a session that is gone from the first page", async () => {
+    const store = await extendedList();
+    disk = disk.filter((session) => session.session_id !== "s890");
+    await write(store);
+    expect(ids(store.getState().sessions)).toEqual(ids(disk.slice(0, 749)));
+    await store.getState().loadMoreSessions();
+    expect(ids(store.getState().sessions)).toEqual(ids(disk));
+  });
+
+  it("still replaces the list for a filter change it overtakes", async () => {
+    const store = await extendedList();
+    disk = disk.filter((_, index) => index % 2 === 0);
+    const filterReload = store.getState().reloadProjectSessions(PROJECT);
+    await store.getState().reloadProjectSessions(PROJECT, { background: true });
+    await filterReload;
+    expect(ids(store.getState().sessions)).toEqual(ids(disk.slice(0, 250)));
+  });
+
+  it("reports a failed reload as a notification and keeps the list", async () => {
+    const store = await extendedList();
+    vi.mocked(toast.error).mockClear();
+    mockedApi.mockRejectedValue(new Error("share is gone"));
+    await write(store);
+    expect(store.getState().error).toBeNull();
+    expect(store.getState().sessions).toHaveLength(750);
+    expect(toast.error).toHaveBeenCalledTimes(1);
   });
 });

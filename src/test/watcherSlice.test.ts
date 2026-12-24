@@ -4,7 +4,10 @@ import {
   createWatcherSlice,
   type WatcherSlice,
 } from "../store/slices/watcherSlice";
-import { AppErrorType, type ClaudeSession } from "../types";
+import type { ClaudeSession } from "../types";
+
+const mockToastError = vi.hoisted(() => vi.fn());
+vi.mock("sonner", () => ({ toast: { error: mockToastError } }));
 
 const flushMicrotasks = async () => {
   await Promise.resolve();
@@ -29,6 +32,7 @@ type TestStore = WatcherSlice & {
   selectedProject: { path: string } | null;
   messages: unknown[];
   isRefreshingAllConversations: boolean;
+  isLoadingMoreSessions: boolean;
   lastSessionLoad: { sessionPath: string; startedAt: number } | null;
   selectSession: ReturnType<typeof vi.fn>;
   selectProject: ReturnType<typeof vi.fn>;
@@ -43,6 +47,7 @@ const createTestStore = () =>
     selectedProject: null,
     messages: [],
     isRefreshingAllConversations: false,
+    isLoadingMoreSessions: false,
     lastSessionLoad: null,
     selectSession: vi.fn().mockResolvedValue(undefined),
     selectProject: vi.fn().mockResolvedValue(undefined),
@@ -180,7 +185,8 @@ describe("watcherSlice refresh coalescing", () => {
     expect(store.getState().selectSession).toHaveBeenCalledTimes(1);
   });
 
-  it("surfaces selected-session refresh failures from the timer callback", async () => {
+  it("reports a failed refresh as a notification, not on the error screen", async () => {
+    mockToastError.mockClear();
     const store = createTestStore();
     store
       .getState()
@@ -193,10 +199,26 @@ describe("watcherSlice refresh coalescing", () => {
     await vi.advanceTimersByTimeAsync(1500);
     await flushMicrotasks();
 
-    expect(store.getState().setError).toHaveBeenCalledWith({
-      type: AppErrorType.UNKNOWN,
-      message: "Failed to refresh session: Error: load failed",
+    expect(mockToastError).toHaveBeenCalledTimes(1);
+    expect(mockToastError.mock.calls[0]?.[0]).toContain("load failed");
+    expect(store.getState().setError).not.toHaveBeenCalled();
+  });
+
+  it("says nothing about a session that is no longer open", async () => {
+    mockToastError.mockClear();
+    const store = createTestStore();
+    store.getState().selectSession.mockImplementationOnce(async () => {
+      store.setState({ selectedSession: null });
+      throw new Error("load failed");
     });
+
+    void store
+      .getState()
+      .triggerSessionRefresh("/project", selectedSession.file_path);
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(store.getState().selectSession).toHaveBeenCalledTimes(1);
+    expect(mockToastError).not.toHaveBeenCalled();
   });
 });
 
@@ -270,6 +292,49 @@ describe("watcherSlice next to the full refresh", () => {
     expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(5000);
     expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(3);
+  });
+
+  it("never runs two reloads of one list, and waits after a slow one", async () => {
+    const store = createTestStore();
+    store.setState({ selectedProject: { path: "/project" } });
+    let running = 0;
+    let mostRunning = 0;
+    store.getState().reloadProjectSessions.mockImplementation(async () => {
+      running += 1;
+      mostRunning = Math.max(mostRunning, running);
+      await new Promise((resolve) => setTimeout(resolve, 8000));
+      running -= 1;
+    });
+    for (let i = 0; i < 60; i += 1) {
+      change(store);
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    expect(mostRunning).toBe(1);
+    // From 250ms, 13250ms and 26250ms: 8 s of reading, then 5 s of rest.
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(3);
+  });
+
+  it("leaves the list alone while more rows are being loaded", async () => {
+    const store = createTestStore();
+    store.setState({
+      selectedProject: { path: "/project" },
+      isLoadingMoreSessions: true,
+    });
+    change(store);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(store.getState().reloadProjectSessions).not.toHaveBeenCalled();
+
+    store.setState({ isLoadingMoreSessions: false });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads the selected project's list for the open session, whatever key the event has", async () => {
+    const store = createTestStore();
+    store.setState({ selectedProject: { path: "copilot-cli:///repo" } });
+    void store.getState().triggerSessionRefresh("copilot-cli://watch", path);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledTimes(1);
   });
 
   it("retries at the end when the reader scrolled up during the reload", async () => {
@@ -362,9 +427,10 @@ describe("watcherSlice wildcard events", () => {
     await vi.advanceTimersByTimeAsync(2000);
     await flushMicrotasks();
 
-    expect(store.getState().reloadProjectSessions).toHaveBeenCalledWith({
-      path: "opencode://hash",
-    });
+    expect(store.getState().reloadProjectSessions).toHaveBeenCalledWith(
+      { path: "opencode://hash" },
+      { background: true }
+    );
     expect(store.getState().selectSession).toHaveBeenCalledWith(
       opencodeSession,
       { reloadReason: "watcher" }

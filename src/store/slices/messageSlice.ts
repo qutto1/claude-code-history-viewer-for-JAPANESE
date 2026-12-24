@@ -19,6 +19,7 @@ import type {
 import { AppErrorType } from "../../types";
 import type { StateCreator } from "zustand";
 import { clearSearchIndex } from "../../utils/searchIndex";
+import { notifyRefreshFailed } from "../../utils/refreshFailure";
 import type { FullAppStore } from "./types";
 import {
   fetchSessionTokenStats,
@@ -607,7 +608,10 @@ export const createMessageSlice: StateCreator<
       // 서브에이전트 로딩 실패 시 toast로 알림 (전체 페이지 에러 방지).
       // shouldTreatAsSubagent(pre-await 캡처)를 사용해 await 중 stack 변이에 영향받지 않음.
       const message = error instanceof Error ? error.message : String(error);
-      if (shouldTreatAsSubagent) {
+      if (isInPlaceReload && options?.reloadReason === "watcher") {
+        // The messages already on screen stay; e.g. the file was deleted.
+        notifyRefreshFailed(error);
+      } else if (shouldTreatAsSubagent) {
         toast.error(`Failed to load subagent messages: ${message}`);
       } else {
         get().setError({ type: AppErrorType.UNKNOWN, message });
